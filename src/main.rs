@@ -5,11 +5,11 @@ mod config;
 mod player;
 
 use api::{TrackView, YandexMusicClient};
-use config::{load_config, save_config, AppConfig};
+use config::{load_config, local_data_dir, save_config, AppConfig};
 use player::AudioPlayer;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tao::dpi::LogicalSize;
@@ -17,12 +17,20 @@ use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
-use tao::window::{Window, WindowBuilder, WindowId};
+use tao::window::{Icon, Window, WindowBuilder, WindowId};
 use wry::http::{header::CONTENT_TYPE, Response};
 use wry::{WebContext, WebView, WebViewBuilder};
 
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
+const GITHUB_RELEASES_URL: &str =
+    "https://api.github.com/repos/anderryy/yamrust/releases/latest";
 const OAUTH_URL: &str =
     "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+
+fn make_app_icon() -> Option<Icon> {
+    Icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64).ok()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -36,9 +44,15 @@ enum RepeatMode {
 enum AppEvent {
     PushUi(String),
     OAuthTokenCaptured(String),
-    TrackAudioReady(String, Vec<u8>),
-    TrackLoadFailed(String),
+    TrackAudioReady(u64, String, Vec<u8>),
+    TrackLoadFailed(u64, String),
+    PrefetchAudioReady(String, Vec<u8>),
+    PrefetchDone(String),
     OpenOAuthWindow,
+    WinDrag,
+    WinMinimize,
+    WinToggleMaximize,
+    WinClose,
     AutoNextTrack,
     StartPlaylistQueue(Vec<TrackView>),
     StartCustomWave(String, Vec<TrackView>),
@@ -107,17 +121,40 @@ enum IpcCommand {
     SetVolume { vol: f32 },
     ToggleLike { track_id: String },
     WaveDislike,
+    WinDrag,
+    WinMinimize,
+    WinToggleMaximize,
+    WinClose,
+    CheckUpdates,
+    DownloadAndInstallUpdate {
+        url: String,
+        #[serde(default)]
+        asset_name: String,
+    },
 }
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum UiOutEvent<'a> {
     Ready {
+        version: &'a str,
         has_token: bool,
         volume: f32,
         shuffle: bool,
         repeat: RepeatMode,
         player_error: Option<&'a str>,
+    },
+    WindowState {
+        maximized: bool,
+    },
+    UpdateStatus {
+        status: &'a str,
+        latest_version: Option<&'a str>,
+        asset_url: Option<&'a str>,
+        asset_name: Option<&'a str>,
+        notes: Option<&'a str>,
+        progress: u8,
+        message: Option<&'a str>,
     },
     AuthRequired,
     LoggedIn {
@@ -239,12 +276,62 @@ struct AppState {
     queue_source: String,
     wave_batch_id: String,
     loading_track_id: Option<String>,
+    play_generation: u64,
+    audio_cache: VecDeque<(String, Vec<u8>)>,
+    prefetching_ids: HashSet<String>,
     shuffle: bool,
     repeat: RepeatMode,
     rng_state: u64,
 }
 
 impl AppState {
+    fn get_cached_audio(&self, tid: &str) -> Option<Vec<u8>> {
+        self.audio_cache
+            .iter()
+            .find(|(id, _)| id == tid)
+            .map(|(_, bytes)| bytes.clone())
+    }
+
+    fn store_cached_audio(&mut self, tid: String, bytes: Vec<u8>) {
+        if let Some(pos) = self.audio_cache.iter().position(|(id, _)| id == &tid) {
+            self.audio_cache.remove(pos);
+        }
+        while self.audio_cache.len() >= 4 {
+            self.audio_cache.pop_front();
+        }
+        self.audio_cache.push_back((tid, bytes));
+    }
+
+    fn prefetch_next_track(&mut self) {
+        let Some(idx) = self.queue_index else {
+            return;
+        };
+        let next_idx = if idx + 1 < self.queue.len() {
+            idx + 1
+        } else {
+            return;
+        };
+        let next_tid = self.queue[next_idx].id.clone();
+        if self.get_cached_audio(&next_tid).is_some() || self.prefetching_ids.contains(&next_tid) {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.prefetching_ids.insert(next_tid.clone());
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let fetched = match client.track_stream_url(&next_tid).await {
+                Ok(url) => client.download_bytes(&url).await.ok(),
+                Err(_) => None,
+            };
+            if let Some(bytes) = fetched {
+                let _ = proxy.send_event(AppEvent::PrefetchAudioReady(next_tid, bytes));
+            } else {
+                let _ = proxy.send_event(AppEvent::PrefetchDone(next_tid));
+            }
+        });
+    }
     fn emit(&self, ev: &UiOutEvent<'_>) {
         if let Ok(json) = serde_json::to_string(ev) {
             let _ = self.proxy.send_event(AppEvent::PushUi(json));
@@ -273,6 +360,7 @@ impl AppState {
                     .map(|t| !t.trim().is_empty())
                     .unwrap_or(false);
                 self.emit(&UiOutEvent::Ready {
+                    version: APP_VERSION,
                     has_token,
                     volume: self.config.volume,
                     shuffle: self.shuffle,
@@ -310,6 +398,9 @@ impl AppState {
                 self.queue.clear();
                 self.queue_index = None;
                 self.loading_track_id = None;
+                self.play_generation += 1;
+                self.audio_cache.clear();
+                self.prefetching_ids.clear();
                 self.config.token = None;
                 save_config(&self.config);
                 self.emit(&UiOutEvent::AuthRequired);
@@ -1099,6 +1190,232 @@ impl AppState {
                     self.emit_queue();
                 }
             }
+            IpcCommand::WinDrag => {
+                let _ = self.proxy.send_event(AppEvent::WinDrag);
+            }
+            IpcCommand::WinMinimize => {
+                let _ = self.proxy.send_event(AppEvent::WinMinimize);
+            }
+            IpcCommand::WinToggleMaximize => {
+                let _ = self.proxy.send_event(AppEvent::WinToggleMaximize);
+            }
+            IpcCommand::WinClose => {
+                let _ = self.proxy.send_event(AppEvent::WinClose);
+            }
+            IpcCommand::CheckUpdates => {
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let emit_update = |status: &str,
+                                       latest: Option<&str>,
+                                       url: Option<&str>,
+                                       asset_name: Option<&str>,
+                                       notes: Option<&str>,
+                                       msg: Option<&str>| {
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::UpdateStatus {
+                            status,
+                            latest_version: latest,
+                            asset_url: url,
+                            asset_name,
+                            notes,
+                            progress: 0,
+                            message: msg,
+                        }) {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    };
+                    let Ok(http) = reqwest::Client::builder()
+                        .user_agent(format!("YamRust/{APP_VERSION}"))
+                        .timeout(Duration::from_secs(12))
+                        .build()
+                    else {
+                        emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
+                        return;
+                    };
+                    let Ok(resp) = http
+                        .get(GITHUB_RELEASES_URL)
+                        .header("Accept", "application/vnd.github+json")
+                        .send()
+                        .await
+                    else {
+                        emit_update("error", None, None, None, None, Some("Не удалось подключиться к GitHub"));
+                        return;
+                    };
+                    if !resp.status().is_success() {
+                        emit_update(
+                            "error",
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&format!("GitHub API HTTP {}", resp.status())),
+                        );
+                        return;
+                    }
+                    let Ok(rel) = resp.json::<serde_json::Value>().await else {
+                        emit_update("error", None, None, None, None, Some("Некорректный ответ GitHub API"));
+                        return;
+                    };
+                    let tag = rel
+                        .get("tag_name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let notes = rel.get("body").and_then(|v| v.as_str()).unwrap_or("");
+                    let cur_ver = parse_semver(APP_VERSION);
+                    let lat_ver = parse_semver(tag);
+                    let is_newer = matches!((cur_ver, lat_ver), (Some(c), Some(l)) if l > c);
+                    if !is_newer {
+                        emit_update("up_to_date", Some(tag), None, None, None, None);
+                        return;
+                    }
+                    let mut chosen: Option<(String, String)> = None;
+                    if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+                        for a in assets {
+                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let dl = a
+                                .get("browser_download_url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if name.to_ascii_lowercase().ends_with(".exe") && !dl.is_empty() {
+                                if name.to_ascii_lowercase().contains("setup") {
+                                    chosen = Some((name.to_string(), dl.to_string()));
+                                    break;
+                                }
+                                if chosen.is_none() {
+                                    chosen = Some((name.to_string(), dl.to_string()));
+                                }
+                            }
+                        }
+                    }
+                    if let Some((aname, aurl)) = chosen {
+                        emit_update(
+                            "available",
+                            Some(tag),
+                            Some(&aurl),
+                            Some(&aname),
+                            Some(notes),
+                            None,
+                        );
+                    } else {
+                        emit_update(
+                            "error",
+                            Some(tag),
+                            None,
+                            None,
+                            None,
+                            Some("В релизе не найден установщик (.exe)"),
+                        );
+                    }
+                });
+            }
+            IpcCommand::DownloadAndInstallUpdate { url, asset_name } => {
+                if !is_allowed_github_download(&url) {
+                    self.emit(&UiOutEvent::UpdateStatus {
+                        status: "error",
+                        latest_version: None,
+                        asset_url: None,
+                        asset_name: None,
+                        notes: None,
+                        progress: 0,
+                        message: Some("Недопустимый источник загрузки обновления"),
+                    });
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let emit_prog = |status: &str, progress: u8, msg: Option<&str>| {
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::UpdateStatus {
+                            status,
+                            latest_version: None,
+                            asset_url: None,
+                            asset_name: None,
+                            notes: None,
+                            progress,
+                            message: msg,
+                        }) {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    };
+                    emit_prog("downloading", 0, None);
+                    let Ok(http) = reqwest::Client::builder()
+                        .user_agent(format!("YamRust/{APP_VERSION}"))
+                        .timeout(Duration::from_secs(180))
+                        .build()
+                    else {
+                        emit_prog("error", 0, Some("Не удалось создать HTTP-клиент"));
+                        return;
+                    };
+                    let Ok(mut resp) = http.get(&url).send().await else {
+                        emit_prog("error", 0, Some("Ошибка скачивания обновления"));
+                        return;
+                    };
+                    if !resp.status().is_success() {
+                        emit_prog("error", 0, Some(&format!("HTTP {}", resp.status())));
+                        return;
+                    }
+                    let total = resp.content_length().unwrap_or(0);
+                    let upd_dir = local_data_dir().join("updates");
+                    let _ = std::fs::create_dir_all(&upd_dir);
+                    let safe_name = if asset_name.to_ascii_lowercase().ends_with(".exe")
+                        && !asset_name.contains(['/', '\\'])
+                    {
+                        asset_name
+                    } else {
+                        "YamRust-Setup.exe".to_string()
+                    };
+                    let target = upd_dir.join(safe_name);
+                    let mut buf: Vec<u8> = Vec::with_capacity(total.min(32 * 1024 * 1024) as usize);
+                    let mut last_pct: u8 = 0;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        buf.extend_from_slice(&chunk);
+                        if total > 0 {
+                            let pct = ((buf.len() as u64 * 100) / total).min(100) as u8;
+                            if pct >= last_pct.saturating_add(5) || pct == 100 {
+                                last_pct = pct;
+                                emit_prog("downloading", pct, None);
+                            }
+                        }
+                    }
+                    if buf.len() < 65536 || !buf.starts_with(b"MZ") {
+                        emit_prog("error", 0, Some("Скачанный файл повреждён"));
+                        return;
+                    }
+                    if std::fs::write(&target, &buf).is_err() {
+                        emit_prog("error", 0, Some("Не удалось сохранить установщик на диск"));
+                        return;
+                    }
+                    emit_prog("installing", 100, None);
+                    let install_dir = std::env::current_exe()
+                        .ok()
+                        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                        .unwrap_or_else(|| {
+                            local_data_dir()
+                                .parent()
+                                .unwrap_or_else(|| std::path::Path::new("."))
+                                .join("Programs")
+                                .join("YamRust")
+                        });
+                    let pid = std::process::id().to_string();
+                    let spawn_res = std::process::Command::new(&target)
+                        .args([
+                            "--silent",
+                            "--wait-pid",
+                            &pid,
+                            "--dir",
+                            &install_dir.to_string_lossy(),
+                            "--launch",
+                        ])
+                        .spawn();
+                    match spawn_res {
+                        Ok(_) => {
+                            let _ = proxy.send_event(AppEvent::WinClose);
+                        }
+                        Err(e) => {
+                            emit_prog("error", 0, Some(&format!("Не удалось запустить установщик: {e}")));
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -1292,13 +1609,8 @@ impl AppState {
         };
 
         let tid = track.id.clone();
-        self.loading_track_id = Some(tid.clone());
-        self.emit(&UiOutEvent::NowPlaying {
-            track: &track,
-            index: idx,
-            queue_len: self.queue.len(),
-            loading: true,
-        });
+        self.play_generation += 1;
+        let gen = self.play_generation;
 
         if self.queue_source == "wave" && !self.wave_batch_id.is_empty() {
             let c = Arc::clone(&client);
@@ -1333,19 +1645,56 @@ impl AppState {
             }
         }
 
+        if let Some(cached_bytes) = self.get_cached_audio(&tid) {
+            self.loading_track_id = None;
+            let vol = self.config.volume;
+            if let Some(ref p) = self.player {
+                p.play_bytes(cached_bytes, vol);
+            }
+            self.emit(&UiOutEvent::NowPlaying {
+                track: &track,
+                index: idx,
+                queue_len: self.queue.len(),
+                loading: false,
+            });
+            self.emit(&UiOutEvent::PlaybackTick {
+                position_secs: 0.0,
+                is_loaded: true,
+                is_paused: false,
+            });
+            self.prefetch_next_track();
+            return;
+        }
+
+        if let Some(ref p) = self.player {
+            p.stop();
+        }
+        self.loading_track_id = Some(tid.clone());
+        self.emit(&UiOutEvent::NowPlaying {
+            track: &track,
+            index: idx,
+            queue_len: self.queue.len(),
+            loading: true,
+        });
+        self.emit(&UiOutEvent::PlaybackTick {
+            position_secs: 0.0,
+            is_loaded: false,
+            is_paused: false,
+        });
+
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
             match client.track_stream_url(&tid).await {
                 Ok(url) => match client.download_bytes(&url).await {
                     Ok(bytes) => {
-                        let _ = proxy.send_event(AppEvent::TrackAudioReady(tid, bytes));
+                        let _ = proxy.send_event(AppEvent::TrackAudioReady(gen, tid, bytes));
                     }
                     Err(e) => {
-                        let _ = proxy.send_event(AppEvent::TrackLoadFailed(e));
+                        let _ = proxy.send_event(AppEvent::TrackLoadFailed(gen, e));
                     }
                 },
                 Err(e) => {
-                    let _ = proxy.send_event(AppEvent::TrackLoadFailed(e));
+                    let _ = proxy.send_event(AppEvent::TrackLoadFailed(gen, e));
                 }
             }
         });
@@ -1451,10 +1800,74 @@ fn extract_allowed_cover_url(query: Option<&str>) -> Option<String> {
     None
 }
 
+fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    let clean = raw.trim().trim_start_matches(['v', 'V']);
+    let base = clean.split('-').next()?;
+    let mut parts = base.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_allowed_github_download(url: &str) -> bool {
+    url.starts_with("https://github.com/anderryy/yamrust/")
+        || url.starts_with("https://objects.githubusercontent.com/")
+        || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn mime_for_asset(rel: &str) -> &'static str {
+    if rel.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if rel.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if rel.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if rel.ends_with(".svg") {
+        "image/svg+xml"
+    } else if rel.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
 fn serve_ui_asset(path: &str) -> Response<Cow<'static, [u8]>> {
     let clean = path.trim_start_matches('/');
-    let (mime, bytes): (&str, &'static [u8]) = match clean {
-        "" | "index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
+    let rel = if clean.is_empty() { "index.html" } else { clean };
+
+    if !rel.contains("..") {
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                let disk_path = if let Some(asset_rel) = rel.strip_prefix("assets/") {
+                    if matches!(asset_rel, "logo.svg" | "icon_64.png" | "icon_256.png") {
+                        Some(exe_dir.join("assets").join(asset_rel))
+                    } else {
+                        None
+                    }
+                } else if matches!(
+                    rel,
+                    "index.html" | "tokens.css" | "base.css" | "app.css" | "app.js"
+                ) {
+                    Some(exe_dir.join("ui").join(rel))
+                } else {
+                    None
+                };
+                if let Some(p) = disk_path {
+                    if let Ok(bytes) = std::fs::read(&p) {
+                        return Response::builder()
+                            .status(200)
+                            .header(CONTENT_TYPE, mime_for_asset(rel))
+                            .body(Cow::Owned(bytes))
+                            .unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    let (mime, bytes): (&str, &'static [u8]) = match rel {
+        "index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
         "tokens.css" => ("text/css; charset=utf-8", include_bytes!("../ui/tokens.css")),
         "base.css" => ("text/css; charset=utf-8", include_bytes!("../ui/base.css")),
         "app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
@@ -1462,6 +1875,9 @@ fn serve_ui_asset(path: &str) -> Response<Cow<'static, [u8]>> {
             "application/javascript; charset=utf-8",
             include_bytes!("../ui/app.js"),
         ),
+        "assets/logo.svg" => ("image/svg+xml", include_bytes!("../assets/logo.svg")),
+        "assets/icon_64.png" => ("image/png", include_bytes!("../assets/icon_64.png")),
+        "assets/icon_256.png" => ("image/png", include_bytes!("../assets/icon_256.png")),
         _ => ("text/plain; charset=utf-8", b"Not found"),
     };
 
@@ -1485,10 +1901,12 @@ fn apply_dark_titlebar(window: &Window) {
     }
     let hwnd = window.hwnd();
     let dark: u32 = 1;
-    let caption_color: u32 = 0x0007_0707; // COLORREF BGR for #070707
+    let round_corners: u32 = 2; // DWMWCP_ROUND on Windows 11
+    let caption_color: u32 = 0x0007_0707;
     let border_color: u32 = 0x001c_1c1c;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 33, &round_corners, 4);
         let _ = DwmSetWindowAttribute(hwnd, 35, &caption_color, 4);
         let _ = DwmSetWindowAttribute(hwnd, 34, &border_color, 4);
     }
@@ -1504,6 +1922,7 @@ fn open_oauth_window(
 ) -> Option<(Window, WebView, WindowId)> {
     let win = WindowBuilder::new()
         .with_title("Вход через Яндекс")
+        .with_window_icon(make_app_icon())
         .with_inner_size(LogicalSize::new(480.0, 680.0))
         .build(event_loop)
         .ok()?;
@@ -1559,15 +1978,15 @@ fn main() {
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let web_data_dir = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("yamrust")
-        .join("webview");
+    let web_data_dir = local_data_dir().join("webview");
     let _ = std::fs::create_dir_all(&web_data_dir);
     let mut web_context = WebContext::new(Some(web_data_dir));
 
     let main_window = WindowBuilder::new()
         .with_title("YamRust")
+        .with_decorations(false)
+        .with_resizable(true)
+        .with_window_icon(make_app_icon())
         .with_inner_size(LogicalSize::new(1180.0, 760.0))
         .with_min_inner_size(LogicalSize::new(820.0, 560.0))
         .build(&event_loop)
@@ -1608,6 +2027,9 @@ fn main() {
         queue_source: String::new(),
         wave_batch_id: String::new(),
         loading_track_id: None,
+        play_generation: 0,
+        audio_cache: VecDeque::with_capacity(4),
+        prefetching_ids: HashSet::new(),
         shuffle: false,
         repeat: RepeatMode::Off,
         rng_state: std::time::SystemTime::now()
@@ -1757,6 +2179,10 @@ fn main() {
                                             uid,
                                             display_name: name.to_string(),
                                             has_plus: plus,
+                                            avatar_url: acc
+                                                .get("avatar_url")
+                                                .and_then(|v| v.as_str())
+                                                .map(str::to_string),
                                         });
                                     }
                                 }
@@ -1829,9 +2255,47 @@ fn main() {
                         st.login_with_token(&token);
                     }
                 }
-                AppEvent::TrackAudioReady(tid, bytes) => {
+                AppEvent::WinDrag => {
+                    let _ = main_window.drag_window();
+                }
+                AppEvent::WinMinimize => {
+                    main_window.set_minimized(true);
+                }
+                AppEvent::WinToggleMaximize => {
+                    let next = !main_window.is_maximized();
+                    main_window.set_maximized(next);
+                    if let Ok(json) =
+                        serde_json::to_string(&UiOutEvent::WindowState { maximized: next })
+                    {
+                        let js = format!("window.__yamEvent && window.__yamEvent({json});");
+                        let _ = main_webview.evaluate_script(&js);
+                    }
+                }
+                AppEvent::WinClose => {
+                    if let Ok(st) = state.lock() {
+                        if let Some(ref p) = st.player {
+                            p.stop();
+                        }
+                    }
+                    *control_flow = ControlFlow::Exit;
+                }
+                AppEvent::PrefetchAudioReady(tid, bytes) => {
                     if let Ok(mut st) = state.lock() {
-                        if st.loading_track_id.as_deref() == Some(&tid) {
+                        st.prefetching_ids.remove(&tid);
+                        st.store_cached_audio(tid, bytes);
+                    }
+                }
+                AppEvent::PrefetchDone(tid) => {
+                    if let Ok(mut st) = state.lock() {
+                        st.prefetching_ids.remove(&tid);
+                    }
+                }
+                AppEvent::TrackAudioReady(gen, tid, bytes) => {
+                    if let Ok(mut st) = state.lock() {
+                        st.store_cached_audio(tid.clone(), bytes.clone());
+                        if gen == st.play_generation
+                            && st.loading_track_id.as_deref() == Some(&tid)
+                        {
                             st.loading_track_id = None;
                             let vol = st.config.volume;
                             if let Some(ref p) = st.player {
@@ -1853,14 +2317,17 @@ fn main() {
                                     is_paused: false,
                                 });
                             }
+                            st.prefetch_next_track();
                         }
                     }
                 }
-                AppEvent::TrackLoadFailed(err) => {
+                AppEvent::TrackLoadFailed(gen, err) => {
                     if let Ok(mut st) = state.lock() {
-                        st.loading_track_id = None;
-                        let msg = format!("Не удалось воспроизвести трек: {err}");
-                        st.emit(&UiOutEvent::Error { message: &msg });
+                        if gen == st.play_generation {
+                            st.loading_track_id = None;
+                            let msg = format!("Не удалось воспроизвести трек: {err}");
+                            st.emit(&UiOutEvent::Error { message: &msg });
+                        }
                     }
                 }
                 AppEvent::AutoNextTrack => {
@@ -1960,5 +2427,13 @@ mod tests {
             Some("https://avatars.yandex.net/get-music-content/123/abc/100x100")
         );
         assert!(extract_allowed_cover_url(Some("u=https%3A%2F%2Fexample.com%2Fx.jpg")).is_none());
+    }
+
+    #[test]
+    fn test_parse_semver() {
+        assert_eq!(parse_semver("0.3.0"), Some((0, 3, 0)));
+        assert_eq!(parse_semver("v1.2.4"), Some((1, 2, 4)));
+        assert!(parse_semver("v0.3.1") > parse_semver("0.3.0"));
+        assert!(parse_semver("v0.3.0") == parse_semver("0.3.0"));
     }
 }

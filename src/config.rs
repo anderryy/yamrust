@@ -17,18 +17,34 @@ impl Default for AppConfig {
     }
 }
 
-fn config_path() -> Option<PathBuf> {
+pub fn config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("YamRust").join("config.json"))
+}
+
+fn legacy_config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("yamrust").join("config.json"))
 }
 
+pub fn local_data_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("YamRust")
+}
+
 pub fn load_config() -> AppConfig {
-    let Some(path) = config_path() else {
-        return AppConfig::default();
-    };
-    let Ok(text) = fs::read_to_string(path) else {
-        return AppConfig::default();
-    };
-    serde_json::from_str(&text).unwrap_or_default()
+    if let Some(path) = config_path() {
+        if let Ok(text) = fs::read_to_string(&path) {
+            return serde_json::from_str(&text).unwrap_or_default();
+        }
+    }
+    if let Some(legacy) = legacy_config_path() {
+        if let Ok(text) = fs::read_to_string(&legacy) {
+            let cfg: AppConfig = serde_json::from_str(&text).unwrap_or_default();
+            save_config(&cfg);
+            return cfg;
+        }
+    }
+    AppConfig::default()
 }
 
 pub fn save_config(cfg: &AppConfig) {

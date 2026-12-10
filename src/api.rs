@@ -14,6 +14,7 @@ pub struct AccountInfo {
     pub uid: u64,
     pub display_name: String,
     pub has_plus: bool,
+    pub avatar_url: Option<String>,
 }
 
 fn normalize_yandex_image_url(raw: &str, size: &str) -> String {
@@ -706,6 +707,12 @@ fn format_reqwest_error(err: &reqwest::Error) -> String {
     parts.join(": ")
 }
 
+#[derive(Debug, Deserialize)]
+struct PassportInfo {
+    default_avatar_id: Option<String>,
+    is_avatar_empty: Option<bool>,
+}
+
 impl YandexMusicClient {
     pub fn new(token: String) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -802,7 +809,25 @@ impl YandexMusicClient {
     }
 
     pub async fn account_status(&self) -> Result<AccountInfo, String> {
-        let res: AccountStatusResult = self.get_json("/account/status").await?;
+        let auth = self.auth_header();
+        let http = self.http.clone();
+        let passport_fut = async move {
+            let resp = http
+                .get("https://login.yandex.ru/info?format=json")
+                .header("Authorization", auth)
+                .timeout(std::time::Duration::from_secs(5))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            resp.json::<PassportInfo>().await.ok()
+        };
+
+        let (status_res, passport) =
+            tokio::join!(self.get_json::<AccountStatusResult>("/account/status"), passport_fut);
+        let res = status_res?;
         let acc = res
             .account
             .ok_or_else(|| "Токен недействителен или нет данных аккаунта".to_string())?;
@@ -815,10 +840,20 @@ impl YandexMusicClient {
             .or(acc.full_name)
             .unwrap_or_else(|| login.clone());
         let has_plus = res.plus.and_then(|p| p.has_plus).unwrap_or(false);
+        let avatar_url = passport.and_then(|p| {
+            let empty = p.is_avatar_empty.unwrap_or(true);
+            let id = p.default_avatar_id?;
+            if empty || id.trim().is_empty() {
+                None
+            } else {
+                Some(format!("https://avatars.yandex.net/get-yapic/{id}/islands-200"))
+            }
+        });
         Ok(AccountInfo {
             uid,
             display_name,
             has_plus,
+            avatar_url,
         })
     }
 

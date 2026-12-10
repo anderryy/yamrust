@@ -1,7 +1,16 @@
 [package]
 name = "yamrust"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+default-run = "yamrust"
+
+[[bin]]
+name = "yamrust"
+path = "src/main.rs"
+
+[[bin]]
+name = "yamrust-setup"
+path = "src/bin/yamrust_setup.rs"
 
 [dependencies]
 wry = "0.47"
@@ -16,6 +25,10 @@ hmac = "0.12"
 sha2 = "0.10"
 base64 = "0.22"
 dirs = "5"
+flate2 = "1"
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = 3

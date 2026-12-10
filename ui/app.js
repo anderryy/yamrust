@@ -76,6 +76,8 @@
     currentAlbumPage: null,
     ctxTarget: null,
     plModalMode: null,
+    appVersion: "0.3.0",
+    pendingUpdate: null,
   };
 
   const els = {
@@ -90,12 +92,29 @@
 
     navIndicator: document.getElementById("nav-indicator"),
     navTabs: Array.from(document.querySelectorAll(".nav-tab")),
+    btnBrandHome: document.getElementById("btn-brand-home"),
+    winDragZones: Array.from(document.querySelectorAll("[data-win-drag]")),
+    btnWinMin: document.getElementById("btn-win-min"),
+    btnWinMax: document.getElementById("btn-win-max"),
+    btnWinClose: document.getElementById("btn-win-close"),
+    authWinMin: document.getElementById("auth-win-min"),
+    authWinMax: document.getElementById("auth-win-max"),
+    authWinClose: document.getElementById("auth-win-close"),
     btnUserMenu: document.getElementById("btn-user-menu"),
     userPopover: document.getElementById("user-popover"),
     accountAvatar: document.getElementById("account-avatar"),
+    accountAvatarLetter: document.getElementById("account-avatar-letter"),
     accountName: document.getElementById("account-name"),
+    accountPlusBadge: document.getElementById("account-plus-badge"),
+    popoverAvatar: document.getElementById("popover-avatar"),
+    popoverAvatarLetter: document.getElementById("popover-avatar-letter"),
     popoverName: document.getElementById("popover-name"),
+    popoverPlanBadge: document.getElementById("popover-plan-badge"),
     popoverPlan: document.getElementById("popover-plan"),
+    appVersionLabel: document.getElementById("app-version-label"),
+    btnCheckUpdates: document.getElementById("btn-check-updates"),
+    updateStatusText: document.getElementById("update-status-text"),
+    btnInstallUpdate: document.getElementById("btn-install-update"),
     btnLogout: document.getElementById("btn-logout"),
 
     errorBanner: document.getElementById("error-banner"),
@@ -377,6 +396,7 @@
     focusLyricsScroll: document.getElementById("focus-lyrics-scroll"),
     focusLyricsLines: document.getElementById("focus-lyrics-lines"),
     focusLyricsCredits: document.getElementById("focus-lyrics-credits"),
+    progressBars: Array.from(document.querySelectorAll(".wave-track-capsule__seek .bar-bg, #floating-dock .progress-wrap .bar-bg, #focus-overlay .progress-wrap .bar-bg")),
   };
 
   // Cover Palette Extraction + Dynamic Smoked Atmospheric Wave
@@ -2383,7 +2403,11 @@
       return;
     }
     els.waveSubline.hidden = false;
-    els.waveSubline.textContent = nextTitle ? `${prefix} · Далее: ${nextTitle}` : prefix;
+    if (state.isLoadingTrack) {
+      els.waveSubline.textContent = `${prefix} · Загрузка трека…`;
+    } else {
+      els.waveSubline.textContent = nextTitle ? `${prefix} · Далее: ${nextTitle}` : prefix;
+    }
   }
 
   function renderNowPlaying() {
@@ -2392,6 +2416,8 @@
     if (!tr) {
       els.tabWave.classList.remove("has-track");
       els.waveHeading.textContent = "Моя волна";
+      els.waveHeading.disabled = true;
+      els.waveCover.classList.remove("is-clickable");
       applyArtistBackdrop(null);
       setArtImage(els.waveCover, els.waveCoverFallback, null, 214);
       setArtImage(els.dockThumb, els.dockCoverFallback, null, 48);
@@ -2437,6 +2463,8 @@
     const coverLg = tr.cover_lg || tr.cover_sm;
     els.tabWave.classList.add("has-track");
     els.waveHeading.textContent = tr.artists;
+    els.waveHeading.disabled = !tr.artist_id;
+    els.waveCover.classList.toggle("is-clickable", Boolean(tr.album_id));
 
     const artistCover =
       tr.artist_cover || (tr.artist_id ? state.artistCoverCache.get(tr.artist_id) : null) || null;
@@ -2521,6 +2549,9 @@
       btn.classList.toggle("is-playing", playing);
       btn.classList.toggle("is-loading", state.isLoadingTrack);
     });
+    els.progressBars.forEach((bar) => {
+      bar.classList.toggle("is-loading", state.isLoadingTrack);
+    });
 
     const playLabel = playing ? "Пауза" : "Воспроизведение";
     els.btnPlay.setAttribute("aria-label", playLabel);
@@ -2588,6 +2619,81 @@
   els.navTabs.forEach((tab) => {
     tab.addEventListener("click", () => switchTab(tab.dataset.tab));
   });
+
+  if (els.btnBrandHome) {
+    els.btnBrandHome.addEventListener("click", () => switchTab("wave"));
+  }
+
+  els.winDragZones.forEach((zone) => {
+    zone.addEventListener("mousedown", (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest("button, a, input, [role='button'], .user-popover")) return;
+      sendIpc({ cmd: "win_drag" });
+    });
+    zone.addEventListener("dblclick", (e) => {
+      if (e.target.closest("button, a, input, [role='button'], .user-popover")) return;
+      sendIpc({ cmd: "win_toggle_maximize" });
+    });
+  });
+
+  [els.btnWinMin, els.authWinMin].filter(Boolean).forEach((b) =>
+    b.addEventListener("click", () => sendIpc({ cmd: "win_minimize" }))
+  );
+  [els.btnWinMax, els.authWinMax].filter(Boolean).forEach((b) =>
+    b.addEventListener("click", () => sendIpc({ cmd: "win_toggle_maximize" }))
+  );
+  [els.btnWinClose, els.authWinClose].filter(Boolean).forEach((b) =>
+    b.addEventListener("click", () => sendIpc({ cmd: "win_close" }))
+  );
+
+  els.waveHeading.addEventListener("click", () => {
+    const tr = state.currentTrack;
+    if (tr && tr.artist_id) {
+      openArtistPage(tr.artist_id, tr.artists);
+    } else if (state.waveTracks.length > 0 && state.waveTracks[0].artist_id) {
+      openArtistPage(state.waveTracks[0].artist_id, state.waveTracks[0].artists);
+    }
+  });
+
+  els.waveCover.addEventListener("click", () => {
+    const tr = state.currentTrack;
+    if (tr && tr.album_id) {
+      openAlbumPage(tr.album_id, tr.album || tr.title);
+    }
+  });
+
+  function renderAccountProfile(acc) {
+    const name = (acc && acc.display_name) || "Аккаунт";
+    const letter = name.charAt(0).toUpperCase();
+    const hasPlus = Boolean(acc && acc.has_plus);
+
+    els.accountName.textContent = name;
+    els.popoverName.textContent = name;
+    els.likesHeroOwner.textContent = name;
+    els.accountAvatarLetter.textContent = letter;
+    els.popoverAvatarLetter.textContent = letter;
+
+    els.accountAvatar.classList.toggle("is-plus", hasPlus);
+    els.popoverAvatar.classList.toggle("is-plus", hasPlus);
+    els.accountPlusBadge.hidden = !hasPlus;
+    els.popoverPlanBadge.hidden = !hasPlus;
+    els.popoverPlan.hidden = hasPlus;
+    if (!hasPlus) {
+      els.popoverPlan.textContent = "Базовый доступ";
+    }
+
+    const avatarSrc = acc && acc.avatar_url ? resolveCoverSampleSrc(acc.avatar_url) : null;
+    [
+      [els.accountAvatar, els.accountAvatarLetter, 32],
+      [els.popoverAvatar, els.popoverAvatarLetter, 40],
+    ].forEach(([boxEl, letterEl, size]) => {
+      setArtImage(boxEl, letterEl, avatarSrc, size);
+      const imgEl = boxEl.querySelector("img");
+      if (imgEl) {
+        imgEl.onerror = () => setArtImage(boxEl, letterEl, null, size);
+      }
+    });
+  }
 
   window.addEventListener("resize", () => {
     const active = document.querySelector(".nav-tab.is-active");
@@ -2839,7 +2945,7 @@
   });
 
   document.addEventListener("click", (e) => {
-    if (!els.userPopover.hidden && !els.userPopover.contains(e.target) && e.target !== els.btnUserMenu) {
+    if (!els.userPopover.hidden && !els.userPopover.contains(e.target) && !els.btnUserMenu.contains(e.target)) {
       els.userPopover.hidden = true;
       els.btnUserMenu.setAttribute("aria-expanded", "false");
     }
@@ -2859,6 +2965,27 @@
   els.mainScroll.addEventListener("scroll", () => {
     if (!els.trackCtxMenu.hidden) closeTrackContextMenu();
   }, { passive: true });
+
+  els.btnCheckUpdates.addEventListener("click", () => {
+    els.btnCheckUpdates.disabled = true;
+    els.btnInstallUpdate.hidden = true;
+    els.updateStatusText.hidden = false;
+    els.updateStatusText.textContent = "Проверяю обновления…";
+    sendIpc({ cmd: "check_updates" });
+  });
+
+  els.btnInstallUpdate.addEventListener("click", () => {
+    if (!state.pendingUpdate || !state.pendingUpdate.url) return;
+    els.btnInstallUpdate.disabled = true;
+    els.btnCheckUpdates.disabled = true;
+    els.updateStatusText.hidden = false;
+    els.updateStatusText.textContent = "Подготовка к скачиванию…";
+    sendIpc({
+      cmd: "download_and_install_update",
+      url: state.pendingUpdate.url,
+      asset_name: state.pendingUpdate.asset_name || "YamRust-Setup.exe",
+    });
+  });
 
   els.btnLogout.addEventListener("click", () => {
     els.userPopover.hidden = true;
@@ -3530,6 +3657,10 @@
 
     switch (ev.type) {
       case "ready":
+        if (ev.version) {
+          state.appVersion = ev.version;
+          if (els.appVersionLabel) els.appVersionLabel.textContent = "v" + ev.version;
+        }
         state.volume = ev.volume ?? 0.8;
         state.prevVolume = state.volume > 0 ? state.volume : 0.8;
         updateVolumeUi();
@@ -3539,6 +3670,39 @@
         if (ev.player_error) showError(ev.player_error);
         if (ev.has_token) {
           els.authStatus.textContent = "Выполняю вход…";
+        }
+        break;
+
+      case "window_state": {
+        const maxed = Boolean(ev.maximized);
+        [els.btnWinMax, els.authWinMax].filter(Boolean).forEach((b) => {
+          b.classList.toggle("is-maximized", maxed);
+          b.setAttribute("aria-label", maxed ? "Восстановить окно" : "Развернуть окно");
+        });
+        break;
+      }
+
+      case "update_status":
+        els.updateStatusText.hidden = false;
+        if (ev.status === "up_to_date") {
+          els.btnCheckUpdates.disabled = false;
+          els.btnInstallUpdate.hidden = true;
+          state.pendingUpdate = null;
+          els.updateStatusText.textContent = "Установлена актуальная версия (v" + state.appVersion + ")";
+        } else if (ev.status === "available") {
+          els.btnCheckUpdates.disabled = false;
+          state.pendingUpdate = { url: ev.asset_url, asset_name: ev.asset_name || "YamRust-Setup.exe" };
+          els.btnInstallUpdate.hidden = false;
+          els.btnInstallUpdate.disabled = false;
+          els.updateStatusText.textContent = "Доступна версия " + (ev.latest_version || "");
+        } else if (ev.status === "downloading") {
+          els.updateStatusText.textContent = "Скачивание установщика: " + (ev.progress || 0) + "%";
+        } else if (ev.status === "installing") {
+          els.updateStatusText.textContent = "Запускаю установщик…";
+        } else if (ev.status === "error") {
+          els.btnCheckUpdates.disabled = false;
+          if (state.pendingUpdate) els.btnInstallUpdate.disabled = false;
+          els.updateStatusText.textContent = ev.message || "Ошибка обновления";
         }
         break;
 
@@ -3563,12 +3727,7 @@
         els.authView.hidden = true;
         els.appView.hidden = false;
         els.btnTokenSubmit.disabled = false;
-        const name = ev.account.display_name || "Аккаунт";
-        els.accountName.textContent = name;
-        els.accountAvatar.textContent = name.charAt(0).toUpperCase();
-        els.popoverName.textContent = name;
-        els.likesHeroOwner.textContent = name;
-        els.popoverPlan.textContent = ev.account.has_plus ? "Яндекс Плюс" : "Базовый доступ";
+        renderAccountProfile(ev.account);
         state.loadingWave = true;
         state.loadingLikes = true;
         state.loadingHome = true;
@@ -3735,6 +3894,8 @@
           updateWaveSubline();
           if (!state.currentTrack && state.waveTracks.length > 0) {
             const first = state.waveTracks[0];
+            els.waveHeading.textContent = first.artists || "Моя волна";
+            els.waveHeading.disabled = !first.artist_id;
             applyArtistBackdrop(first.artist_cover || null);
             setArtImage(els.waveCover, els.waveCoverFallback, first.cover_lg || first.cover_sm, 214);
             extractCoverPalette(first.cover_sm || first.cover_lg);

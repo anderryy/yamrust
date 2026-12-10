@@ -1,0 +1,29 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+
+fn main() {
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    println!("cargo:rerun-if-env-changed=YAMRUST_SETUP_PAYLOAD");
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let fallback = out_dir.join("empty_payload.bin");
+    if !fallback.exists() {
+        let _ = fs::write(&fallback, []);
+    }
+
+    let payload_path = env::var("YAMRUST_SETUP_PAYLOAD")
+        .ok()
+        .filter(|p| !p.trim().is_empty() && PathBuf::from(p).exists())
+        .unwrap_or_else(|| fallback.to_string_lossy().into_owned());
+    println!("cargo:rustc-env=YAMRUST_SETUP_PAYLOAD_PATH={payload_path}");
+
+    #[cfg(target_os = "windows")]
+    {
+        if std::path::Path::new("assets/icon.ico").exists() {
+            let mut res = winresource::WindowsResource::new();
+            res.set_icon("assets/icon.ico");
+            let _ = res.compile();
+        }
+    }
+}
