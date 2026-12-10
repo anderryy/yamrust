@@ -78,6 +78,7 @@
     plModalMode: null,
     appVersion: "0.3.1",
     pendingUpdate: null,
+    updateBannerDismissed: false,
     lastRenderedTrackId: null,
   };
 
@@ -107,6 +108,7 @@
     accountAvatarLetter: document.getElementById("account-avatar-letter"),
     accountName: document.getElementById("account-name"),
     accountPlusBadge: document.getElementById("account-plus-badge"),
+    accountUpdateBadge: document.getElementById("account-update-badge"),
     popoverAvatar: document.getElementById("popover-avatar"),
     popoverAvatarLetter: document.getElementById("popover-avatar-letter"),
     popoverName: document.getElementById("popover-name"),
@@ -116,6 +118,11 @@
     btnCheckUpdates: document.getElementById("btn-check-updates"),
     updateStatusText: document.getElementById("update-status-text"),
     btnInstallUpdate: document.getElementById("btn-install-update"),
+    updateBanner: document.getElementById("update-banner"),
+    updateBannerText: document.getElementById("update-banner-text"),
+    updateBannerVer: document.getElementById("update-banner-ver"),
+    btnBannerUpdate: document.getElementById("btn-banner-update"),
+    btnBannerDismiss: document.getElementById("btn-banner-dismiss"),
     btnLogout: document.getElementById("btn-logout"),
 
     errorBanner: document.getElementById("error-banner"),
@@ -3110,7 +3117,23 @@
     if (!els.trackCtxMenu.hidden) closeTrackContextMenu();
   }, { passive: true });
 
+  function startPendingUpdateDownload() {
+    if (!state.pendingUpdate || !state.pendingUpdate.url) return;
+    els.btnInstallUpdate.disabled = true;
+    els.btnCheckUpdates.disabled = true;
+    els.btnBannerUpdate.disabled = true;
+    els.updateStatusText.hidden = false;
+    els.updateStatusText.textContent = "Подготовка к скачиванию…";
+    els.updateBannerText.textContent = "Подготовка…";
+    sendIpc({
+      cmd: "download_and_install_update",
+      url: state.pendingUpdate.url,
+      asset_name: state.pendingUpdate.asset_name || "YamRust-Setup.exe",
+    });
+  }
+
   els.btnCheckUpdates.addEventListener("click", () => {
+    state.updateBannerDismissed = false;
     els.btnCheckUpdates.disabled = true;
     els.btnInstallUpdate.hidden = true;
     els.updateStatusText.hidden = false;
@@ -3118,17 +3141,11 @@
     sendIpc({ cmd: "check_updates" });
   });
 
-  els.btnInstallUpdate.addEventListener("click", () => {
-    if (!state.pendingUpdate || !state.pendingUpdate.url) return;
-    els.btnInstallUpdate.disabled = true;
-    els.btnCheckUpdates.disabled = true;
-    els.updateStatusText.hidden = false;
-    els.updateStatusText.textContent = "Подготовка к скачиванию…";
-    sendIpc({
-      cmd: "download_and_install_update",
-      url: state.pendingUpdate.url,
-      asset_name: state.pendingUpdate.asset_name || "YamRust-Setup.exe",
-    });
+  els.btnInstallUpdate.addEventListener("click", startPendingUpdateDownload);
+  els.btnBannerUpdate.addEventListener("click", startPendingUpdateDownload);
+  els.btnBannerDismiss.addEventListener("click", () => {
+    state.updateBannerDismissed = true;
+    els.updateBanner.hidden = true;
   });
 
   els.btnLogout.addEventListener("click", () => {
@@ -3835,25 +3852,43 @@
       }
 
       case "update_status":
+        if (ev.silent && ev.status === "error") break;
         els.updateStatusText.hidden = false;
         if (ev.status === "up_to_date") {
           els.btnCheckUpdates.disabled = false;
           els.btnInstallUpdate.hidden = true;
+          els.accountUpdateBadge.hidden = true;
+          els.updateBanner.hidden = true;
           state.pendingUpdate = null;
           els.updateStatusText.textContent = "Установлена актуальная версия (v" + state.appVersion + ")";
         } else if (ev.status === "available") {
+          const verStr = ev.latest_version || "";
           els.btnCheckUpdates.disabled = false;
           state.pendingUpdate = { url: ev.asset_url, asset_name: ev.asset_name || "YamRust-Setup.exe" };
           els.btnInstallUpdate.hidden = false;
           els.btnInstallUpdate.disabled = false;
-          els.updateStatusText.textContent = "Доступна версия " + (ev.latest_version || "");
+          els.accountUpdateBadge.hidden = false;
+          els.updateStatusText.textContent = "Доступна версия " + verStr;
+          els.updateBannerText.textContent = "Доступно обновление";
+          els.updateBannerVer.textContent = verStr;
+          els.updateBannerVer.hidden = !verStr;
+          els.btnBannerUpdate.disabled = false;
+          if (!state.updateBannerDismissed) {
+            els.updateBanner.hidden = false;
+          }
         } else if (ev.status === "downloading") {
-          els.updateStatusText.textContent = "Скачивание установщика: " + (ev.progress || 0) + "%";
+          const pct = ev.progress || 0;
+          els.updateStatusText.textContent = "Скачивание установщика: " + pct + "%";
+          els.updateBannerText.textContent = "Скачивание: " + pct + "%";
         } else if (ev.status === "installing") {
           els.updateStatusText.textContent = "Запускаю установщик…";
+          els.updateBannerText.textContent = "Запускаю установщик…";
         } else if (ev.status === "error") {
           els.btnCheckUpdates.disabled = false;
-          if (state.pendingUpdate) els.btnInstallUpdate.disabled = false;
+          if (state.pendingUpdate) {
+            els.btnInstallUpdate.disabled = false;
+            els.btnBannerUpdate.disabled = false;
+          }
           els.updateStatusText.textContent = ev.message || "Ошибка обновления";
         }
         break;

@@ -176,7 +176,10 @@ enum IpcCommand {
     WinMinimize,
     WinToggleMaximize,
     WinClose,
-    CheckUpdates,
+    CheckUpdates {
+        #[serde(default)]
+        silent: bool,
+    },
     DownloadAndInstallUpdate {
         url: String,
         #[serde(default)]
@@ -206,6 +209,7 @@ enum UiOutEvent<'a> {
         notes: Option<&'a str>,
         progress: u8,
         message: Option<&'a str>,
+        silent: bool,
     },
     AuthRequired,
     LoggedIn {
@@ -423,6 +427,7 @@ impl AppState {
                         self.login_with_token(&tok);
                     }
                 }
+                self.spawn_update_check(true);
             }
             IpcCommand::OpenOAuth => {
                 let _ = self.proxy.send_event(AppEvent::OpenOAuthWindow);
@@ -1256,221 +1261,8 @@ impl AppState {
             IpcCommand::WinClose => {
                 let _ = self.proxy.send_event(AppEvent::WinClose);
             }
-            IpcCommand::CheckUpdates => {
-                let proxy = self.proxy.clone();
-                self.rt.spawn(async move {
-                    let emit_update = |status: &str,
-                                       latest: Option<&str>,
-                                       url: Option<&str>,
-                                       asset_name: Option<&str>,
-                                       notes: Option<&str>,
-                                       msg: Option<&str>| {
-                        if let Ok(json) = serde_json::to_string(&UiOutEvent::UpdateStatus {
-                            status,
-                            latest_version: latest,
-                            asset_url: url,
-                            asset_name,
-                            notes,
-                            progress: 0,
-                            message: msg,
-                        }) {
-                            let _ = proxy.send_event(AppEvent::PushUi(json));
-                        }
-                    };
-                    let Ok(http) = reqwest::Client::builder()
-                        .user_agent(format!("YamRust/{APP_VERSION}"))
-                        .timeout(Duration::from_secs(12))
-                        .build()
-                    else {
-                        emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
-                        return;
-                    };
-                    let Ok(no_redir) = reqwest::Client::builder()
-                        .user_agent(format!("YamRust/{APP_VERSION}"))
-                        .redirect(reqwest::redirect::Policy::none())
-                        .timeout(Duration::from_secs(12))
-                        .build()
-                    else {
-                        emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
-                        return;
-                    };
-
-                    // Primary path: GitHub web /releases/latest redirect avoids the 60/hr unauthenticated API limit
-                    let latest_web_url = format!("{GITHUB_WEB_BASE}/releases/latest");
-                    let mut resolved_tag: Option<String> = None;
-                    let mut web_err: Option<String> = None;
-
-                    match no_redir.head(&latest_web_url).send().await {
-                        Ok(resp) => {
-                            if let Some(loc) = resp
-                                .headers()
-                                .get(reqwest::header::LOCATION)
-                                .and_then(|v| v.to_str().ok())
-                            {
-                                resolved_tag = extract_release_tag_from_url(loc);
-                            }
-                            if resolved_tag.is_none() {
-                                resolved_tag = extract_release_tag_from_url(resp.url().as_str());
-                            }
-                        }
-                        Err(e) => {
-                            web_err = Some(e.to_string());
-                        }
-                    }
-
-                    // Fallback to GET without redirect if HEAD had no tag
-                    if resolved_tag.is_none() {
-                        if let Ok(resp) = no_redir.get(&latest_web_url).send().await {
-                            if let Some(loc) = resp
-                                .headers()
-                                .get(reqwest::header::LOCATION)
-                                .and_then(|v| v.to_str().ok())
-                            {
-                                resolved_tag = extract_release_tag_from_url(loc);
-                            }
-                            if resolved_tag.is_none() {
-                                resolved_tag = extract_release_tag_from_url(resp.url().as_str());
-                            }
-                        }
-                    }
-
-                    // Last-resort fallback to GitHub REST API if web redirect did not return a tag
-                    let mut api_fallback_rel: Option<serde_json::Value> = None;
-                    if resolved_tag.is_none() {
-                        match http
-                            .get(GITHUB_RELEASES_URL)
-                            .header("Accept", "application/vnd.github+json")
-                            .send()
-                            .await
-                        {
-                            Ok(resp) if resp.status().is_success() => {
-                                if let Ok(rel) = resp.json::<serde_json::Value>().await {
-                                    resolved_tag = rel
-                                        .get("tag_name")
-                                        .and_then(|v| v.as_str())
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-                                    api_fallback_rel = Some(rel);
-                                }
-                            }
-                            Ok(resp) => {
-                                emit_update(
-                                    "error",
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                    Some(&format!("Не удалось проверить обновления (HTTP {})", resp.status())),
-                                );
-                                return;
-                            }
-                            Err(_) => {
-                                let msg = if web_err.is_some() {
-                                    "Не удалось подключиться к GitHub"
-                                } else {
-                                    "Не удалось определить последнюю версию на GitHub"
-                                };
-                                emit_update("error", None, None, None, None, Some(msg));
-                                return;
-                            }
-                        }
-                    }
-
-                    let Some(tag) = resolved_tag else {
-                        emit_update(
-                            "error",
-                            None,
-                            None,
-                            None,
-                            None,
-                            Some("Релиз на GitHub ещё не опубликован"),
-                        );
-                        return;
-                    };
-
-                    let cur_ver = parse_semver(APP_VERSION);
-                    let lat_ver = parse_semver(&tag);
-                    let is_newer = matches!((cur_ver, lat_ver), (Some(c), Some(l)) if l > c);
-                    if !is_newer {
-                        emit_update("up_to_date", Some(&tag), None, None, None, None);
-                        return;
-                    }
-
-                    let mut chosen: Option<(String, String)> = None;
-                    let expanded_url = format!("{GITHUB_WEB_BASE}/releases/expanded_assets/{tag}");
-                    if let Ok(resp) = http.get(&expanded_url).send().await {
-                        if resp.status().is_success() {
-                            if let Ok(html) = resp.text().await {
-                                chosen = extract_exe_asset_from_expanded_html(&html);
-                            }
-                        }
-                    }
-
-                    if chosen.is_none() {
-                        let direct_setup =
-                            format!("{GITHUB_WEB_BASE}/releases/download/{tag}/YamRust-Setup.exe");
-                        if let Ok(resp) = no_redir.head(&direct_setup).send().await {
-                            if resp.status().is_success() || resp.status().is_redirection() {
-                                chosen = Some(("YamRust-Setup.exe".to_string(), direct_setup));
-                            }
-                        }
-                    }
-
-                    if chosen.is_none() {
-                        if api_fallback_rel.is_none() {
-                            if let Ok(resp) = http
-                                .get(GITHUB_RELEASES_URL)
-                                .header("Accept", "application/vnd.github+json")
-                                .send()
-                                .await
-                            {
-                                if resp.status().is_success() {
-                                    api_fallback_rel = resp.json::<serde_json::Value>().await.ok();
-                                }
-                            }
-                        }
-                        if let Some(rel) = api_fallback_rel.as_ref() {
-                            if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
-                                for a in assets {
-                                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                                    let dl = a
-                                        .get("browser_download_url")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("");
-                                    if name.to_ascii_lowercase().ends_with(".exe") && !dl.is_empty() {
-                                        if name.to_ascii_lowercase().contains("setup") {
-                                            chosen = Some((name.to_string(), dl.to_string()));
-                                            break;
-                                        }
-                                        if chosen.is_none() {
-                                            chosen = Some((name.to_string(), dl.to_string()));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some((aname, aurl)) = chosen {
-                        emit_update(
-                            "available",
-                            Some(&tag),
-                            Some(&aurl),
-                            Some(&aname),
-                            None,
-                            None,
-                        );
-                    } else {
-                        emit_update(
-                            "error",
-                            Some(&tag),
-                            None,
-                            None,
-                            None,
-                            Some("В релизе не найден установщик (.exe)"),
-                        );
-                    }
-                });
+            IpcCommand::CheckUpdates { silent } => {
+                self.spawn_update_check(silent);
             }
             IpcCommand::DownloadAndInstallUpdate { url, asset_name } => {
                 if !is_allowed_github_download(&url) {
@@ -1482,6 +1274,7 @@ impl AppState {
                         notes: None,
                         progress: 0,
                         message: Some("Недопустимый источник загрузки обновления"),
+                        silent: false,
                     });
                     return;
                 }
@@ -1496,6 +1289,7 @@ impl AppState {
                             notes: None,
                             progress,
                             message: msg,
+                            silent: false,
                         }) {
                             let _ = proxy.send_event(AppEvent::PushUi(json));
                         }
@@ -1728,6 +1522,224 @@ impl AppState {
                         let _ = proxy.send_event(AppEvent::PushUi(json));
                     }
                 }
+            }
+        });
+    }
+
+    fn spawn_update_check(&self, silent: bool) {
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let emit_update = |status: &str,
+                               latest: Option<&str>,
+                               url: Option<&str>,
+                               asset_name: Option<&str>,
+                               notes: Option<&str>,
+                               msg: Option<&str>| {
+                if silent && status == "error" {
+                    return;
+                }
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::UpdateStatus {
+                    status,
+                    latest_version: latest,
+                    asset_url: url,
+                    asset_name,
+                    notes,
+                    progress: 0,
+                    message: msg,
+                    silent,
+                }) {
+                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                }
+            };
+            let Ok(http) = reqwest::Client::builder()
+                .user_agent(format!("YamRust/{APP_VERSION}"))
+                .timeout(Duration::from_secs(12))
+                .build()
+            else {
+                emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
+                return;
+            };
+            let Ok(no_redir) = reqwest::Client::builder()
+                .user_agent(format!("YamRust/{APP_VERSION}"))
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(12))
+                .build()
+            else {
+                emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
+                return;
+            };
+
+            let latest_web_url = format!("{GITHUB_WEB_BASE}/releases/latest");
+            let mut resolved_tag: Option<String> = None;
+            let mut web_err: Option<String> = None;
+
+            match no_redir.head(&latest_web_url).send().await {
+                Ok(resp) => {
+                    if let Some(loc) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        resolved_tag = extract_release_tag_from_url(loc);
+                    }
+                    if resolved_tag.is_none() {
+                        resolved_tag = extract_release_tag_from_url(resp.url().as_str());
+                    }
+                }
+                Err(e) => {
+                    web_err = Some(e.to_string());
+                }
+            }
+
+            if resolved_tag.is_none() {
+                if let Ok(resp) = no_redir.get(&latest_web_url).send().await {
+                    if let Some(loc) = resp
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                    {
+                        resolved_tag = extract_release_tag_from_url(loc);
+                    }
+                    if resolved_tag.is_none() {
+                        resolved_tag = extract_release_tag_from_url(resp.url().as_str());
+                    }
+                }
+            }
+
+            let mut api_fallback_rel: Option<serde_json::Value> = None;
+            if resolved_tag.is_none() {
+                match http
+                    .get(GITHUB_RELEASES_URL)
+                    .header("Accept", "application/vnd.github+json")
+                    .send()
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        if let Ok(rel) = resp.json::<serde_json::Value>().await {
+                            resolved_tag = rel
+                                .get("tag_name")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            api_fallback_rel = Some(rel);
+                        }
+                    }
+                    Ok(resp) => {
+                        emit_update(
+                            "error",
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(&format!("Не удалось проверить обновления (HTTP {})", resp.status())),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        let msg = if web_err.is_some() {
+                            "Не удалось подключиться к GitHub"
+                        } else {
+                            "Не удалось определить последнюю версию на GitHub"
+                        };
+                        emit_update("error", None, None, None, None, Some(msg));
+                        return;
+                    }
+                }
+            }
+
+            let Some(tag) = resolved_tag else {
+                emit_update(
+                    "error",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("Релиз на GitHub ещё не опубликован"),
+                );
+                return;
+            };
+
+            let cur_ver = parse_semver(APP_VERSION);
+            let lat_ver = parse_semver(&tag);
+            let is_newer = matches!((cur_ver, lat_ver), (Some(c), Some(l)) if l > c);
+            if !is_newer {
+                emit_update("up_to_date", Some(&tag), None, None, None, None);
+                return;
+            }
+
+            let mut chosen: Option<(String, String)> = None;
+            let expanded_url = format!("{GITHUB_WEB_BASE}/releases/expanded_assets/{tag}");
+            if let Ok(resp) = http.get(&expanded_url).send().await {
+                if resp.status().is_success() {
+                    if let Ok(html) = resp.text().await {
+                        chosen = extract_exe_asset_from_expanded_html(&html);
+                    }
+                }
+            }
+
+            if chosen.is_none() {
+                let direct_setup =
+                    format!("{GITHUB_WEB_BASE}/releases/download/{tag}/YamRust-Setup.exe");
+                if let Ok(resp) = no_redir.head(&direct_setup).send().await {
+                    if resp.status().is_success() || resp.status().is_redirection() {
+                        chosen = Some(("YamRust-Setup.exe".to_string(), direct_setup));
+                    }
+                }
+            }
+
+            if chosen.is_none() {
+                if api_fallback_rel.is_none() {
+                    if let Ok(resp) = http
+                        .get(GITHUB_RELEASES_URL)
+                        .header("Accept", "application/vnd.github+json")
+                        .send()
+                        .await
+                    {
+                        if resp.status().is_success() {
+                            api_fallback_rel = resp.json::<serde_json::Value>().await.ok();
+                        }
+                    }
+                }
+                if let Some(rel) = api_fallback_rel.as_ref() {
+                    if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+                        for a in assets {
+                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                            let dl = a
+                                .get("browser_download_url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if name.to_ascii_lowercase().ends_with(".exe") && !dl.is_empty() {
+                                if name.to_ascii_lowercase().contains("setup") {
+                                    chosen = Some((name.to_string(), dl.to_string()));
+                                    break;
+                                }
+                                if chosen.is_none() {
+                                    chosen = Some((name.to_string(), dl.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some((aname, aurl)) = chosen {
+                emit_update(
+                    "available",
+                    Some(&tag),
+                    Some(&aurl),
+                    Some(&aname),
+                    None,
+                    None,
+                );
+            } else {
+                emit_update(
+                    "error",
+                    Some(&tag),
+                    None,
+                    None,
+                    None,
+                    Some("В релизе не найден установщик (.exe)"),
+                );
             }
         });
     }
@@ -2663,5 +2675,10 @@ mod tests {
                     .to_string()
             ))
         );
+        let c1: IpcCommand = serde_json::from_str(r#"{"cmd":"check_updates"}"#).unwrap();
+        assert!(matches!(c1, IpcCommand::CheckUpdates { silent: false }));
+        let c2: IpcCommand =
+            serde_json::from_str(r#"{"cmd":"check_updates","silent":true}"#).unwrap();
+        assert!(matches!(c2, IpcCommand::CheckUpdates { silent: true }));
     }
 }

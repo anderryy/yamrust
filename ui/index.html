@@ -101,6 +101,7 @@
               <span id="account-name" class="user-island__name">Аккаунт</span>
               <span id="account-plus-badge" class="plus-badge" hidden>+ Плюс</span>
             </span>
+            <span id="account-update-badge" class="update-pill" title="Доступно обновление" aria-hidden="true" hidden>↑</span>
           </button>
           <div id="user-popover" class="user-popover glass-pill" role="menu" hidden>
             <div class="user-popover__profile">
@@ -154,6 +155,22 @@
     <div id="error-banner" class="error-banner error-banner--floating glass-pill" role="alert" hidden>
       <span id="error-banner-text"></span>
       <button id="btn-dismiss-error" type="button" class="btn btn--ghost" aria-label="Скрыть ошибку">Закрыть</button>
+    </div>
+
+    <div id="update-banner" class="update-banner glass-pill" role="status" hidden>
+      <div class="update-banner__body">
+        <span id="update-banner-text" class="update-banner__title">Доступно обновление</span>
+        <span id="update-banner-ver" class="update-banner__ver num"></span>
+      </div>
+      <div class="update-banner__actions">
+        <button id="btn-banner-update" type="button" class="btn btn--primary btn--sm">Обновить</button>
+        <button id="btn-banner-dismiss" type="button" class="icon-btn icon-btn--xs" aria-label="Скрыть уведомление">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
     </div>
 
     <!-- TAB: FULLSCREEN MY WAVE + FLOATING RAILS -->
