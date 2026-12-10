@@ -1125,9 +1125,17 @@ fn main() {
     if silent {
         if uninstall {
             perform_uninstall(&install_dir, false);
-        } else if let Ok(exe) = perform_install(&install_dir, true) {
-            if launch_after {
-                let _ = Command::new(exe).spawn();
+        } else {
+            let is_existing_install = install_dir.join("uninstall.exe").exists();
+            let create_desktop = if is_existing_install {
+                desktop_shortcut_path().map(|p| p.exists()).unwrap_or(false)
+            } else {
+                true
+            };
+            if let Ok(exe) = perform_install(&install_dir, create_desktop) {
+                if launch_after {
+                    let _ = Command::new(exe).spawn();
+                }
             }
         }
         return;

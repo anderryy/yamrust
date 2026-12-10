@@ -1,5 +1,6 @@
 use rodio::{Decoder, OutputStream, Sink};
 use std::io::Cursor;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +14,7 @@ pub struct AudioState {
 }
 
 enum AudioCmd {
-    Play(Vec<u8>, f32),
+    Play(u64, Vec<u8>, f32),
     Pause,
     Resume,
     Stop,
@@ -24,6 +25,7 @@ enum AudioCmd {
 pub struct AudioPlayer {
     tx: Sender<AudioCmd>,
     state: Arc<Mutex<AudioState>>,
+    play_seq: Arc<AtomicU64>,
 }
 
 impl AudioPlayer {
@@ -31,6 +33,8 @@ impl AudioPlayer {
         let (tx, rx) = mpsc::channel::<AudioCmd>();
         let state = Arc::new(Mutex::new(AudioState::default()));
         let state_bg = Arc::clone(&state);
+        let play_seq = Arc::new(AtomicU64::new(0));
+        let seq_bg = Arc::clone(&play_seq);
 
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -51,12 +55,18 @@ impl AudioPlayer {
             let mut base_pos_secs: f32 = 0.0;
             let mut play_started_at: Option<Instant> = None;
             let mut paused = false;
+            let mut active_seq: u64 = 0;
 
             loop {
                 // Process all pending commands
                 while let Ok(cmd) = rx.try_recv() {
                     match cmd {
-                        AudioCmd::Play(bytes, vol) => {
+                        AudioCmd::Play(seq, bytes, vol) => {
+                            // Skip stale queued decodes when skipping tracks rapidly
+                            if seq < seq_bg.load(Ordering::Acquire) {
+                                continue;
+                            }
+                            active_seq = seq;
                             let volume = vol.clamp(0.0, 1.0);
                             if let Some(old) = sink.take() {
                                 old.stop();
@@ -79,9 +89,11 @@ impl AudioPlayer {
                                     }
                                 }
                                 Err(_) => {
-                                    if let Ok(mut st) = state_bg.lock() {
-                                        st.is_loaded = false;
-                                        st.track_finished = true;
+                                    if active_seq == seq_bg.load(Ordering::Acquire) {
+                                        if let Ok(mut st) = state_bg.lock() {
+                                            st.is_loaded = false;
+                                            st.track_finished = true;
+                                        }
                                     }
                                 }
                             }
@@ -120,8 +132,10 @@ impl AudioPlayer {
                             base_pos_secs = 0.0;
                             play_started_at = None;
                             paused = false;
-                            if let Ok(mut st) = state_bg.lock() {
-                                *st = AudioState::default();
+                            if active_seq == seq_bg.load(Ordering::Acquire) {
+                                if let Ok(mut st) = state_bg.lock() {
+                                    *st = AudioState::default();
+                                }
                             }
                         }
                         AudioCmd::SetVolume(v) => {
@@ -151,10 +165,12 @@ impl AudioPlayer {
                     if s.empty() {
                         sink = None;
                         play_started_at = None;
-                        if let Ok(mut st) = state_bg.lock() {
-                            st.is_loaded = false;
-                            st.is_paused = false;
-                            st.track_finished = true;
+                        if active_seq == seq_bg.load(Ordering::Acquire) {
+                            if let Ok(mut st) = state_bg.lock() {
+                                st.is_loaded = false;
+                                st.is_paused = false;
+                                st.track_finished = true;
+                            }
                         }
                     } else if !paused {
                         let pos = base_pos_secs
@@ -175,22 +191,47 @@ impl AudioPlayer {
             .recv()
             .map_err(|e| format!("Ошибка потока аудио: {e}"))??;
 
-        Ok(Self { tx, state })
+        Ok(Self {
+            tx,
+            state,
+            play_seq,
+        })
     }
 
     pub fn play_bytes(&self, bytes: Vec<u8>, volume: f32) {
-        let _ = self.tx.send(AudioCmd::Play(bytes, volume));
+        let seq = self.play_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Ok(mut st) = self.state.lock() {
+            st.is_loaded = true;
+            st.is_paused = false;
+            st.position_secs = 0.0;
+            st.track_finished = false;
+        }
+        let _ = self.tx.send(AudioCmd::Play(seq, bytes, volume));
     }
 
     pub fn pause(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.is_loaded {
+                st.is_paused = true;
+            }
+        }
         let _ = self.tx.send(AudioCmd::Pause);
     }
 
     pub fn resume(&self) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.is_loaded {
+                st.is_paused = false;
+            }
+        }
         let _ = self.tx.send(AudioCmd::Resume);
     }
 
     pub fn stop(&self) {
+        self.play_seq.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut st) = self.state.lock() {
+            *st = AudioState::default();
+        }
         let _ = self.tx.send(AudioCmd::Stop);
     }
 
@@ -199,6 +240,11 @@ impl AudioPlayer {
     }
 
     pub fn seek(&self, secs: f32) {
+        if let Ok(mut st) = self.state.lock() {
+            if st.is_loaded {
+                st.position_secs = secs.max(0.0);
+            }
+        }
         let _ = self.tx.send(AudioCmd::Seek(secs));
     }
 

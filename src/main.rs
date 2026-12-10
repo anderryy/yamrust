@@ -697,6 +697,9 @@ impl AppState {
                 });
             }
             IpcCommand::TogglePlay => {
+                if self.loading_track_id.is_some() {
+                    return;
+                }
                 if let Some(ref p) = self.player {
                     let st = p.state();
                     if st.is_loaded {
@@ -2332,11 +2335,28 @@ fn main() {
         .expect("Failed to build WebView");
 
     let mut oauth_win: Option<(Window, WebView, WindowId)> = None;
+    let mut last_maximized = main_window.is_maximized();
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Resized(_),
+                ..
+            } if window_id == main_window_id => {
+                let maxed = main_window.is_maximized();
+                if maxed != last_maximized {
+                    last_maximized = maxed;
+                    if let Ok(json) =
+                        serde_json::to_string(&UiOutEvent::WindowState { maximized: maxed })
+                    {
+                        let js = format!("window.__yamEvent && window.__yamEvent({json});");
+                        let _ = main_webview.evaluate_script(&js);
+                    }
+                }
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::CloseRequested,

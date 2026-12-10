@@ -76,8 +76,9 @@
     currentAlbumPage: null,
     ctxTarget: null,
     plModalMode: null,
-    appVersion: "0.3.0",
+    appVersion: "0.3.1",
     pendingUpdate: null,
+    lastRenderedTrackId: null,
   };
 
   const els = {
@@ -784,14 +785,62 @@
     return m + ":" + (s < 10 ? "0" + s : String(s));
   }
 
+  let errorHideTimer = null;
+
   function showError(msg) {
     els.errorBannerText.textContent = msg;
     els.errorBanner.hidden = false;
+    if (errorHideTimer) clearTimeout(errorHideTimer);
+    errorHideTimer = setTimeout(hideError, 6000);
   }
 
   function hideError() {
+    if (errorHideTimer) {
+      clearTimeout(errorHideTimer);
+      errorHideTimer = null;
+    }
     els.errorBanner.hidden = true;
     els.errorBannerText.textContent = "";
+  }
+
+  function animateEnter(el) {
+    if (!el) return;
+    el.classList.remove("is-entering");
+    void el.offsetWidth;
+    el.classList.add("is-entering");
+  }
+
+  function triggerTrackSwap(elements) {
+    const targets = elements.filter(Boolean);
+    if (targets.length === 0) return;
+    targets.forEach((el) => el.classList.remove("is-track-swap"));
+    void targets[0].offsetWidth;
+    targets.forEach((el) => el.classList.add("is-track-swap"));
+  }
+
+  function closeWavePopovers(except = "") {
+    if (except !== "user" && !els.userPopover.hidden) {
+      els.userPopover.hidden = true;
+      els.btnUserMenu.setAttribute("aria-expanded", "false");
+    }
+    if (except !== "vol" && !els.waveVolPopover.hidden) {
+      els.waveVolPopover.hidden = true;
+      els.btnWaveVol.setAttribute("aria-expanded", "false");
+    }
+    if (except !== "info" && !els.waveInfoPopover.hidden) {
+      els.waveInfoPopover.hidden = true;
+      els.btnWaveInfo.setAttribute("aria-expanded", "false");
+    }
+    if (except !== "tune" && !els.moodCapsule.hidden) {
+      els.moodCapsule.hidden = true;
+      els.btnWaveTune.classList.remove("is-active");
+      els.btnWaveTune.setAttribute("aria-expanded", "false");
+    }
+    if (except !== "queue" && !els.waveQueueDrawer.hidden) {
+      els.waveQueueDrawer.hidden = true;
+      els.btnWaveQueue.classList.remove("is-active");
+      els.btnWaveQueue.setAttribute("aria-expanded", "false");
+    }
   }
 
   function moveNavIndicator(tabEl) {
@@ -803,6 +852,7 @@
   function switchTab(tabKey, opts = {}) {
     const inColSubDetail = tabKey === "collection" && !opts.keepDetail && (!els.likesDetailView.hidden || !els.playlistDetailView.hidden);
     if (state.activeTab === tabKey && !state.showingEntity && !inColSubDetail) return;
+    closeWavePopovers();
     state.activeTab = tabKey;
     state.showingEntity = false;
     state.entityHistory = [];
@@ -826,8 +876,10 @@
 
     if (!isWave) {
       els.mainScroll.scrollTop = 0;
+      animateEnter(document.getElementById("tab-" + tabKey));
     } else {
       startWaveLoop();
+      animateEnter(els.tabWave.querySelector(".wave-center"));
     }
 
     if (tabKey === "wave") {
@@ -919,43 +971,53 @@
     return eq;
   }
 
-  function buildTrackRow(track, idx, fullList, source, opts = {}) {
-    const playingId = state.currentTrack ? state.currentTrack.id : null;
-    const isPlaying = state.isLoaded && !state.isPaused;
-    const isCurrent = playingId === track.id;
-    const displayNum = (opts.chartItem && opts.chartItem.position) || (idx + 1);
-
-    const row = document.createElement("div");
-    row.className = "track-row" + (isCurrent ? " is-playing" : "");
-    row.setAttribute("role", "listitem");
-    row.dataset.trackId = track.id;
-    row.dataset.trackIndex = String(displayNum);
-    row.tabIndex = 0;
-
-    const numSlot = document.createElement("div");
-    numSlot.className = "track-row__num-slot";
-    if (isCurrent) {
-      numSlot.appendChild(buildEqualizer(isPlaying));
-    } else if (opts.chartItem) {
+  function buildTrackNumContent(displayNum, chartProgress) {
+    if (chartProgress === "up" || chartProgress === "down" || chartProgress === "new") {
       const wrap = document.createElement("div");
       wrap.className = "chart-rank-wrap";
       const num = document.createElement("span");
       num.className = "track-idx num";
       num.textContent = String(displayNum);
       wrap.appendChild(num);
-      const prog = opts.chartItem.progress || "";
-      if (prog === "up" || prog === "down" || prog === "new") {
-        const shift = document.createElement("span");
-        shift.className = "chart-shift" + (prog === "up" ? " chart-shift--up" : prog === "down" ? " chart-shift--down" : "");
-        shift.textContent = prog === "up" ? "▲" : prog === "down" ? "▼" : "•";
-        wrap.appendChild(shift);
-      }
-      numSlot.appendChild(wrap);
+      const shift = document.createElement("span");
+      shift.className =
+        "chart-shift" +
+        (chartProgress === "up"
+          ? " chart-shift--up"
+          : chartProgress === "down"
+            ? " chart-shift--down"
+            : "");
+      shift.textContent = chartProgress === "up" ? "▲" : chartProgress === "down" ? "▼" : "•";
+      wrap.appendChild(shift);
+      return wrap;
+    }
+    const num = document.createElement("span");
+    num.className = "track-idx num";
+    num.textContent = String(displayNum);
+    return num;
+  }
+
+  function buildTrackRow(track, idx, fullList, source, opts = {}) {
+    const playingId = state.currentTrack ? state.currentTrack.id : null;
+    const isPlaying = state.isLoaded && !state.isPaused;
+    const isCurrent = playingId === track.id;
+    const displayNum = (opts.chartItem && opts.chartItem.position) || (idx + 1);
+    const chartProgress = (opts.chartItem && opts.chartItem.progress) || "";
+
+    const row = document.createElement("div");
+    row.className = "track-row" + (isCurrent ? " is-playing" : "");
+    row.setAttribute("role", "listitem");
+    row.dataset.trackId = track.id;
+    row.dataset.trackIndex = String(displayNum);
+    if (chartProgress) row.dataset.chartProgress = chartProgress;
+    row.tabIndex = 0;
+
+    const numSlot = document.createElement("div");
+    numSlot.className = "track-row__num-slot";
+    if (isCurrent) {
+      numSlot.appendChild(buildEqualizer(isPlaying));
     } else {
-      const num = document.createElement("span");
-      num.className = "track-idx num";
-      num.textContent = String(displayNum);
-      numSlot.appendChild(num);
+      numSlot.appendChild(buildTrackNumContent(displayNum, chartProgress));
     }
     row.appendChild(numSlot);
 
@@ -1057,8 +1119,8 @@
     row.appendChild(moreBtn);
 
     const triggerPlay = () => {
-      if (state.currentTrack && state.currentTrack.id === track.id && state.isLoaded) {
-        sendIpc({ cmd: "toggle_play" });
+      if (state.currentTrack && state.currentTrack.id === track.id && (state.isLoaded || state.isLoadingTrack)) {
+        if (state.isLoaded) sendIpc({ cmd: "toggle_play" });
       } else if (source === "focus_queue") {
         sendIpc({ cmd: "play_queue_index", index: idx });
       } else {
@@ -1141,10 +1203,9 @@
         const slot = row.querySelector(".track-row__num-slot");
         if (slot) {
           slot.textContent = "";
-          const num = document.createElement("span");
-          num.className = "track-idx num";
-          num.textContent = row.dataset.trackIndex || "";
-          slot.appendChild(num);
+          slot.appendChild(
+            buildTrackNumContent(row.dataset.trackIndex || "", row.dataset.chartProgress || "")
+          );
         }
         const overlay = row.querySelector(".track-cover__play");
         if (overlay) overlay.classList.remove("is-playing");
@@ -1402,6 +1463,7 @@
     els.playlistDetailView.hidden = true;
     els.likesDetailView.hidden = false;
     els.mainScroll.scrollTop = 0;
+    animateEnter(els.likesDetailView);
     renderLikes();
   }
 
@@ -1410,6 +1472,7 @@
     els.likesDetailView.hidden = true;
     els.collectionOverview.hidden = false;
     els.mainScroll.scrollTop = 0;
+    animateEnter(els.collectionOverview);
     renderCollectionView();
   }
 
@@ -1715,6 +1778,7 @@
     els.entityError.hidden = true;
     els.albumPageView.hidden = true;
     els.artistPageView.hidden = false;
+    animateEnter(els.artistPageView);
 
     els.artistPageName.textContent = artist.name;
     els.artistHeroFallback.textContent = (artist.name || "A").charAt(0).toUpperCase();
@@ -1757,6 +1821,7 @@
     els.entityError.hidden = true;
     els.artistPageView.hidden = true;
     els.albumPageView.hidden = false;
+    animateEnter(els.albumPageView);
 
     els.albumPageKind.textContent = album.album_type === "single" ? "Сингл" : "Альбом";
     els.albumPageTitle.textContent = album.title;
@@ -1916,6 +1981,7 @@
     els.collectionOverview.hidden = true;
     els.likesDetailView.hidden = true;
     els.playlistDetailView.hidden = false;
+    animateEnter(els.playlistDetailView);
     els.playlistDetailTitle.textContent = pl.title;
     const owned = isOwnedPlaylist(pl);
     els.btnPlaylistRename.hidden = !owned;
@@ -1930,6 +1996,7 @@
     els.playlistDetailView.hidden = true;
     els.collectionOverview.hidden = false;
     els.mainScroll.scrollTop = 0;
+    animateEnter(els.collectionOverview);
     renderCollectionView();
   }
 
@@ -2028,6 +2095,20 @@
     sendIpc({ cmd: "search", query: q });
   }
 
+  const STATION_CATEGORY_LABELS = {
+    genre: "Жанр",
+    genres: "Жанры",
+    mood: "Настроение",
+    moods: "Настроения",
+    activity: "Занятия",
+    activities: "Занятия",
+    epoch: "Эпоха",
+    epochs: "Эпохи",
+    editorial: "Подборка",
+    local: "Волна",
+    all: "Волна",
+  };
+
   function renderSearchStations() {
     const list = state.stations.length > 0 ? state.stations : DEFAULT_STATIONS;
     els.searchStationsGrid.textContent = "";
@@ -2070,7 +2151,8 @@
 
       const cat = document.createElement("div");
       cat.className = "station-card__cat";
-      cat.textContent = st.category || "Волна";
+      const rawCat = String(st.category || "").toLowerCase().trim();
+      cat.textContent = STATION_CATEGORY_LABELS[rawCat] || st.category || "Волна";
 
       card.appendChild(art);
       card.appendChild(title);
@@ -2410,10 +2492,21 @@
     }
   }
 
-  function renderNowPlaying() {
+  function syncNowPlayingLikeButtons() {
+    const tr = state.currentTrack;
+    const liked = Boolean(tr && state.likedIds.has(tr.id));
+    [els.btnWaveLike, els.btnDockLike, els.btnFocusLike].forEach((b) => {
+      b.disabled = !tr;
+      b.classList.toggle("is-liked", liked);
+      b.setAttribute("aria-pressed", liked ? "true" : "false");
+    });
+  }
+
+  function renderNowPlaying(opts = {}) {
     const tr = state.currentTrack;
 
     if (!tr) {
+      state.lastRenderedTrackId = null;
       els.tabWave.classList.remove("has-track");
       els.waveHeading.textContent = "Моя волна";
       els.waveHeading.disabled = true;
@@ -2426,8 +2519,6 @@
       els.waveExplicitBadge.hidden = true;
       els.waveHeroArtist.hidden = false;
       els.waveHeroArtist.textContent = "Нажмите на кнопку воспроизведения";
-      els.btnWaveLike.disabled = true;
-      els.btnWaveLike.classList.remove("is-liked");
       els.btnWaveDislike.disabled = true;
       els.btnWaveMore.disabled = true;
       els.btnWaveInfo.disabled = true;
@@ -2436,16 +2527,13 @@
 
       els.dockTitle.textContent = "Ничего не играет";
       els.dockArtist.textContent = "Выберите трек";
-      els.btnDockLike.disabled = true;
-      els.btnDockLike.classList.remove("is-liked");
       els.btnDockDislike.disabled = true;
       els.btnDockMore.disabled = true;
       els.focusTitle.textContent = "Ничего не играет";
       els.focusExplicitBadge.hidden = true;
       els.btnFocusArtist.textContent = "Выберите трек";
       els.btnFocusArtist.disabled = true;
-      els.btnFocusLike.disabled = true;
-      els.btnFocusLike.classList.remove("is-liked");
+      syncNowPlayingLikeButtons();
       updateWaveSubline();
       updatePlaybackControlsUi();
       if (state.focusOpen) {
@@ -2454,6 +2542,9 @@
       }
       return;
     }
+
+    const trackChanged = !state.lastRenderedTrackId || state.lastRenderedTrackId !== tr.id;
+    state.lastRenderedTrackId = tr.id;
 
     if (tr.id !== state.lastRecordedTrackId) {
       state.lastRecordedTrackId = tr.id;
@@ -2466,14 +2557,28 @@
     els.waveHeading.disabled = !tr.artist_id;
     els.waveCover.classList.toggle("is-clickable", Boolean(tr.album_id));
 
-    const artistCover =
-      tr.artist_cover || (tr.artist_id ? state.artistCoverCache.get(tr.artist_id) : null) || null;
-    applyArtistBackdrop(artistCover);
+    if (trackChanged || opts.artistVisualUpdated) {
+      const artistCover =
+        tr.artist_cover || (tr.artist_id ? state.artistCoverCache.get(tr.artist_id) : null) || null;
+      applyArtistBackdrop(artistCover);
+    }
 
-    setArtImage(els.waveCover, els.waveCoverFallback, coverLg, 214);
-    setArtImage(els.dockThumb, els.dockCoverFallback, tr.cover_sm, 48);
-    setArtImage(els.focusCover, els.focusCoverFallback, coverLg, 360);
-    extractCoverPalette(tr.cover_sm || coverLg);
+    if (trackChanged) {
+      setArtImage(els.waveCover, els.waveCoverFallback, coverLg, 214);
+      setArtImage(els.dockThumb, els.dockCoverFallback, tr.cover_sm, 48);
+      setArtImage(els.focusCover, els.focusCoverFallback, coverLg, 360);
+      extractCoverPalette(tr.cover_sm || coverLg);
+
+      triggerTrackSwap([
+        els.waveCover,
+        els.waveHeading,
+        els.waveHeroTitle.closest(".wave-track-capsule__meta"),
+        els.dockThumb,
+        els.dockTitle.closest(".dock__meta"),
+        state.focusOpen ? els.focusCover : null,
+        state.focusOpen ? els.focusTitle.closest(".focus-meta") : null,
+      ]);
+    }
 
     els.waveHeroTitle.textContent = tr.title;
     els.waveExplicitBadge.hidden = !tr.explicit;
@@ -2501,12 +2606,7 @@
     els.btnFocusArtist.textContent = tr.artists;
     els.btnFocusArtist.disabled = !tr.artist_id;
 
-    const liked = state.likedIds.has(tr.id);
-    [els.btnWaveLike, els.btnDockLike, els.btnFocusLike].forEach((b) => {
-      b.disabled = false;
-      b.classList.toggle("is-liked", liked);
-      b.setAttribute("aria-pressed", liked ? "true" : "false");
-    });
+    syncNowPlayingLikeButtons();
 
     const total = Math.max(1, tr.duration_secs || 0);
     els.seekRange.max = String(total);
@@ -2518,7 +2618,7 @@
     els.focusTimeTotal.textContent = totalStr;
     updateWaveSubline();
     updatePlaybackControlsUi();
-    if (state.focusOpen) {
+    if (state.focusOpen && trackChanged) {
       if (state.focusTab === "queue") renderFocusQueue();
       else ensureFocusLyricsLoaded();
     }
@@ -2545,6 +2645,7 @@
     els.focusProgressFill.style.setProperty("--progress", ratio);
 
     const playing = state.isLoaded && !state.isPaused;
+    els.focusOverlay.classList.toggle("is-paused", !playing);
     [els.btnPlay, els.btnWavePlay, els.btnFocusPlay].forEach((btn) => {
       btn.classList.toggle("is-playing", playing);
       btn.classList.toggle("is-loading", state.isLoadingTrack);
@@ -2676,7 +2777,7 @@
   });
 
   els.waveCover.addEventListener("click", () => {
-    const tr = state.currentTrack;
+    const tr = state.currentTrack || (state.waveTracks && state.waveTracks[0]);
     if (tr && tr.album_id) {
       openAlbumPage(tr.album_id, tr.album || tr.title);
     }
@@ -2715,15 +2816,21 @@
     });
   }
 
+  let resizeRaf = 0;
   window.addEventListener("resize", () => {
-    const active = document.querySelector(".nav-tab.is-active");
-    if (active) moveNavIndicator(active);
-    if (state.activeTab === "wave") drawWaveFrame();
+    if (resizeRaf) cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      const active = document.querySelector(".nav-tab.is-active");
+      if (active) moveNavIndicator(active);
+      if (state.activeTab === "wave") drawWaveFrame();
+    });
   });
 
   els.btnUserMenu.addEventListener("click", (e) => {
     e.stopPropagation();
     const nextHidden = !els.userPopover.hidden;
+    if (!nextHidden) closeWavePopovers("user");
     els.userPopover.hidden = nextHidden;
     els.btnUserMenu.setAttribute("aria-expanded", nextHidden ? "false" : "true");
   });
@@ -2731,6 +2838,7 @@
   els.btnWaveVol.addEventListener("click", (e) => {
     e.stopPropagation();
     const nextHidden = !els.waveVolPopover.hidden;
+    if (!nextHidden) closeWavePopovers("vol");
     els.waveVolPopover.hidden = nextHidden;
     els.btnWaveVol.setAttribute("aria-expanded", nextHidden ? "false" : "true");
   });
@@ -2739,6 +2847,7 @@
     e.stopPropagation();
     if (els.btnWaveInfo.disabled) return;
     const nextHidden = !els.waveInfoPopover.hidden;
+    if (!nextHidden) closeWavePopovers("info");
     els.waveInfoPopover.hidden = nextHidden;
     els.btnWaveInfo.setAttribute("aria-expanded", nextHidden ? "false" : "true");
   });
@@ -2977,6 +3086,21 @@
       els.waveInfoPopover.hidden = true;
       els.btnWaveInfo.setAttribute("aria-expanded", "false");
     }
+    if (!els.moodCapsule.hidden && !els.moodCapsule.contains(e.target) && !els.btnWaveTune.contains(e.target)) {
+      els.moodCapsule.hidden = true;
+      els.btnWaveTune.classList.remove("is-active");
+      els.btnWaveTune.setAttribute("aria-expanded", "false");
+    }
+    if (
+      !els.waveQueueDrawer.hidden &&
+      !els.waveQueueDrawer.contains(e.target) &&
+      !els.btnWaveQueue.contains(e.target) &&
+      !els.trackCtxMenu.contains(e.target)
+    ) {
+      els.waveQueueDrawer.hidden = true;
+      els.btnWaveQueue.classList.remove("is-active");
+      els.btnWaveQueue.setAttribute("aria-expanded", "false");
+    }
     if (!els.trackCtxMenu.hidden && !els.trackCtxMenu.contains(e.target)) {
       closeTrackContextMenu();
     }
@@ -3012,8 +3136,10 @@
     sendIpc({ cmd: "logout" });
   });
 
-  els.btnWaveTune.addEventListener("click", () => {
+  els.btnWaveTune.addEventListener("click", (e) => {
+    e.stopPropagation();
     const nextHidden = !els.moodCapsule.hidden;
+    if (!nextHidden) closeWavePopovers("tune");
     els.moodCapsule.hidden = nextHidden;
     els.btnWaveTune.classList.toggle("is-active", !nextHidden);
     els.btnWaveTune.setAttribute("aria-expanded", nextHidden ? "false" : "true");
@@ -3055,8 +3181,10 @@
     });
   });
 
-  els.btnWaveQueue.addEventListener("click", () => {
+  els.btnWaveQueue.addEventListener("click", (e) => {
+    e.stopPropagation();
     const nextHidden = !els.waveQueueDrawer.hidden;
+    if (!nextHidden) closeWavePopovers("queue");
     els.waveQueueDrawer.hidden = nextHidden;
     els.btnWaveQueue.classList.toggle("is-active", !nextHidden);
     els.btnWaveQueue.setAttribute("aria-expanded", nextHidden ? "false" : "true");
@@ -3069,6 +3197,7 @@
   });
 
   function playOrToggleWave() {
+    if (state.isLoadingTrack) return;
     if (state.currentTrack && state.isLoaded) {
       sendIpc({ cmd: "toggle_play" });
     } else if (state.waveTracks.length > 0) {
@@ -3269,7 +3398,10 @@
 
   els.btnDismissError.addEventListener("click", hideError);
 
-  els.btnPlay.addEventListener("click", () => sendIpc({ cmd: "toggle_play" }));
+  els.btnPlay.addEventListener("click", () => {
+    if (state.currentTrack && state.isLoaded) sendIpc({ cmd: "toggle_play" });
+    else playOrToggleWave();
+  });
   els.btnNext.addEventListener("click", () => sendIpc({ cmd: "next_track" }));
   els.btnPrev.addEventListener("click", () => sendIpc({ cmd: "prev_track" }));
   els.btnShuffle.addEventListener("click", () => sendIpc({ cmd: "toggle_shuffle" }));
@@ -3799,7 +3931,7 @@
           state.dirty.likes = true;
         }
         state.likedIds.forEach((id) => syncLikedRows(id, true));
-        renderNowPlaying();
+        syncNowPlayingLikeButtons();
         break;
 
       case "playlists":
@@ -3916,13 +4048,15 @@
             const first = state.waveTracks[0];
             els.waveHeading.textContent = first.artists || "Моя волна";
             els.waveHeading.disabled = !first.artist_id;
+            els.waveCover.classList.toggle("is-clickable", Boolean(first.album_id));
             applyArtistBackdrop(first.artist_cover || null);
             setArtImage(els.waveCover, els.waveCoverFallback, first.cover_lg || first.cover_sm, 214);
             extractCoverPalette(first.cover_sm || first.cover_lg);
             els.waveHeroTitle.textContent = first.title;
             els.waveExplicitBadge.hidden = !first.explicit;
-            els.waveHeroArtist.hidden = false;
-            els.waveHeroArtist.textContent = first.artists;
+            const subAlb = first.album && first.album !== first.title ? first.album : "";
+            els.waveHeroArtist.hidden = !subAlb;
+            els.waveHeroArtist.textContent = subAlb;
           }
         }
         break;
@@ -4007,7 +4141,7 @@
         }
         syncLikedRows(ev.track_id, ev.liked);
         if (state.currentTrack && state.currentTrack.id === ev.track_id) {
-          renderNowPlaying();
+          syncNowPlayingLikeButtons();
         }
         break;
 
