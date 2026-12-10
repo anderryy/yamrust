@@ -1,0 +1,1964 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod api;
+mod config;
+mod player;
+
+use api::{TrackView, YandexMusicClient};
+use config::{load_config, save_config, AppConfig};
+use player::AudioPlayer;
+use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tao::dpi::LogicalSize;
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+#[cfg(target_os = "windows")]
+use tao::platform::windows::WindowExtWindows;
+use tao::window::{Window, WindowBuilder, WindowId};
+use wry::http::{header::CONTENT_TYPE, Response};
+use wry::{WebContext, WebView, WebViewBuilder};
+
+const OAUTH_URL: &str =
+    "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RepeatMode {
+    Off,
+    All,
+    One,
+}
+
+#[derive(Debug)]
+enum AppEvent {
+    PushUi(String),
+    OAuthTokenCaptured(String),
+    TrackAudioReady(String, Vec<u8>),
+    TrackLoadFailed(String),
+    OpenOAuthWindow,
+    AutoNextTrack,
+    StartPlaylistQueue(Vec<TrackView>),
+    StartCustomWave(String, Vec<TrackView>),
+    RollbackTrackLike(String, bool),
+    RollbackArtistLike(String, bool),
+    RollbackAlbumLike(String, bool),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum IpcCommand {
+    Init,
+    OpenOAuth,
+    LoginToken { token: String },
+    Logout,
+    LoadPlaylist {
+        kind: u64,
+        #[serde(default)]
+        owner_uid: Option<u64>,
+    },
+    PlayPlaylist {
+        kind: u64,
+        #[serde(default)]
+        owner_uid: Option<u64>,
+    },
+    LoadArtist { artist_id: String },
+    LoadAlbum { album_id: String },
+    LoadHome,
+    PlayArtistWave { artist_id: String },
+    PlayStation { station_id: String },
+    ToggleLikeArtist { artist_id: String },
+    ToggleLikeAlbum { album_id: String },
+    CreatePlaylist { title: String },
+    DeletePlaylist { kind: u64 },
+    RenamePlaylist { kind: u64, title: String },
+    AddTrackToPlaylist {
+        kind: u64,
+        track_id: String,
+        #[serde(default)]
+        album_id: Option<String>,
+    },
+    RemoveTrackFromPlaylist { kind: u64, index: usize },
+    QueueInsertNext { track: TrackView },
+    QueueAppend { track: TrackView },
+    LoadWave { append: bool },
+    SetWaveMood { mood: String },
+    SetWaveSettings {
+        mood_energy: String,
+        diversity: String,
+        language: String,
+    },
+    Search { query: String },
+    PlayQueue {
+        tracks: Vec<TrackView>,
+        index: usize,
+        source: String,
+    },
+    PlayQueueIndex { index: usize },
+    LoadLyrics { track_id: String },
+    TogglePlay,
+    NextTrack,
+    PrevTrack,
+    ToggleShuffle,
+    CycleRepeat,
+    Seek { secs: f32 },
+    SetVolume { vol: f32 },
+    ToggleLike { track_id: String },
+    WaveDislike,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UiOutEvent<'a> {
+    Ready {
+        has_token: bool,
+        volume: f32,
+        shuffle: bool,
+        repeat: RepeatMode,
+        player_error: Option<&'a str>,
+    },
+    AuthRequired,
+    LoggedIn {
+        account: &'a api::AccountInfo,
+    },
+    LoginError {
+        message: &'a str,
+    },
+    LikedTracks {
+        tracks: Vec<TrackView>,
+        liked_ids: Vec<String>,
+    },
+    Playlists {
+        playlists: Vec<api::PlaylistSummary>,
+    },
+    LikedArtists {
+        artists: Vec<api::LikedArtistSummary>,
+    },
+    LikedAlbums {
+        albums: Vec<api::AlbumSummary>,
+    },
+    HomeFeed {
+        data: api::HomeFeedData,
+    },
+    PlaylistTracks {
+        kind: u64,
+        tracks: Vec<TrackView>,
+    },
+    PlaylistCreated {
+        playlist: api::PlaylistSummary,
+    },
+    PlaylistDeleted {
+        kind: u64,
+    },
+    PlaylistRenamed {
+        kind: u64,
+        title: String,
+    },
+    PlaylistTrackAdded {
+        kind: u64,
+        track_count: usize,
+    },
+    SearchAll {
+        data: api::SearchAllData,
+    },
+    Stations {
+        stations: Vec<api::RotorStationSummary>,
+    },
+    WaveTracks {
+        batch_id: &'a str,
+        tracks: Vec<TrackView>,
+        append: bool,
+    },
+    QueueUpdated {
+        tracks: &'a [TrackView],
+        index: usize,
+        source: &'a str,
+    },
+    TrackLyrics {
+        lyrics: api::TrackLyricsData,
+    },
+    NowPlaying {
+        track: &'a TrackView,
+        index: usize,
+        queue_len: usize,
+        loading: bool,
+    },
+    PlaybackTick {
+        position_secs: f32,
+        is_loaded: bool,
+        is_paused: bool,
+    },
+    ModesUpdated {
+        shuffle: bool,
+        repeat: RepeatMode,
+    },
+    LikeToggled {
+        track_id: &'a str,
+        liked: bool,
+    },
+    ArtistVisual {
+        track_id: &'a str,
+        artist_cover: &'a str,
+    },
+    ArtistPage {
+        artist: api::ArtistPageData,
+        liked: bool,
+    },
+    AlbumPage {
+        album: api::AlbumPageData,
+        liked: bool,
+    },
+    ArtistLikeToggled {
+        artist_id: &'a str,
+        liked: bool,
+    },
+    AlbumLikeToggled {
+        album_id: &'a str,
+        liked: bool,
+    },
+    Error {
+        message: &'a str,
+    },
+}
+
+struct AppState {
+    rt: tokio::runtime::Runtime,
+    proxy: EventLoopProxy<AppEvent>,
+    config: AppConfig,
+    client: Option<Arc<YandexMusicClient>>,
+    account: Option<api::AccountInfo>,
+    player: Option<AudioPlayer>,
+    player_error: Option<String>,
+    liked_ids: HashSet<String>,
+    liked_artist_ids: HashSet<String>,
+    liked_album_ids: HashSet<String>,
+    queue: Vec<TrackView>,
+    queue_index: Option<usize>,
+    queue_source: String,
+    wave_batch_id: String,
+    loading_track_id: Option<String>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    rng_state: u64,
+}
+
+impl AppState {
+    fn emit(&self, ev: &UiOutEvent<'_>) {
+        if let Ok(json) = serde_json::to_string(ev) {
+            let _ = self.proxy.send_event(AppEvent::PushUi(json));
+        }
+    }
+
+    fn emit_queue(&self) {
+        self.emit(&UiOutEvent::QueueUpdated {
+            tracks: &self.queue,
+            index: self.queue_index.unwrap_or(0),
+            source: &self.queue_source,
+        });
+    }
+
+    fn handle_ipc(&mut self, raw: &str) {
+        let Ok(cmd) = serde_json::from_str::<IpcCommand>(raw) else {
+            return;
+        };
+
+        match cmd {
+            IpcCommand::Init => {
+                let has_token = self
+                    .config
+                    .token
+                    .as_deref()
+                    .map(|t| !t.trim().is_empty())
+                    .unwrap_or(false);
+                self.emit(&UiOutEvent::Ready {
+                    has_token,
+                    volume: self.config.volume,
+                    shuffle: self.shuffle,
+                    repeat: self.repeat,
+                    player_error: self.player_error.as_deref(),
+                });
+                if let Some(tok) = self.config.token.clone() {
+                    if !tok.trim().is_empty() {
+                        self.login_with_token(&tok);
+                    }
+                }
+            }
+            IpcCommand::OpenOAuth => {
+                let _ = self.proxy.send_event(AppEvent::OpenOAuthWindow);
+            }
+            IpcCommand::LoginToken { token } => {
+                let extracted = extract_token(&token);
+                if extracted.is_empty() {
+                    self.emit(&UiOutEvent::LoginError {
+                        message: "Вставьте корректный токен или ссылку авторизации.",
+                    });
+                    return;
+                }
+                self.login_with_token(&extracted);
+            }
+            IpcCommand::Logout => {
+                if let Some(ref p) = self.player {
+                    p.stop();
+                }
+                self.client = None;
+                self.account = None;
+                self.liked_ids.clear();
+                self.liked_artist_ids.clear();
+                self.liked_album_ids.clear();
+                self.queue.clear();
+                self.queue_index = None;
+                self.loading_track_id = None;
+                self.config.token = None;
+                save_config(&self.config);
+                self.emit(&UiOutEvent::AuthRequired);
+            }
+            IpcCommand::LoadPlaylist { kind, owner_uid } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let target_uid = owner_uid.unwrap_or(acc.uid);
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_tracks(target_uid, kind).await {
+                        Ok(tracks) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::PlaylistTracks {
+                                kind,
+                                tracks: views,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось загрузить плейлист: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::PlayPlaylist { kind, owner_uid } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let target_uid = owner_uid.unwrap_or(acc.uid);
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_tracks(target_uid, kind).await {
+                        Ok(tracks) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::PlaylistTracks {
+                                kind,
+                                tracks: views.clone(),
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if !views.is_empty() {
+                                let _ = proxy.send_event(AppEvent::StartPlaylistQueue(views));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось запустить плейлист: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::LoadWave { append } => {
+                let queue_tail = if append {
+                    self.queue.last().map(|t| t.id.clone())
+                } else {
+                    None
+                };
+                self.fetch_wave(append, queue_tail);
+            }
+            IpcCommand::SetWaveMood { mood } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let (mood_energy, diversity) = match mood.as_str() {
+                    "active" => ("active", "default"),
+                    "calm" => ("calm", "default"),
+                    "sad" => ("sad", "default"),
+                    "discover" => ("all", "discover"),
+                    _ => ("all", "default"),
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    if let Err(e) = client.set_wave_settings(mood_energy, diversity, "any").await {
+                        let msg = format!("Настройка волны: {e}");
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                        return;
+                    }
+                    match client.wave_tracks(None).await {
+                        Ok((batch_id, tracks)) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                                batch_id: &batch_id,
+                                tracks: views,
+                                append: false,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Моя волна: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::SetWaveSettings {
+                mood_energy,
+                diversity,
+                language,
+            } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    if let Err(e) = client
+                        .set_wave_settings(&mood_energy, &diversity, &language)
+                        .await
+                    {
+                        let msg = format!("Настройка волны: {e}");
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                        return;
+                    }
+                    match client.wave_tracks(None).await {
+                        Ok((batch_id, tracks)) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                                batch_id: &batch_id,
+                                tracks: views,
+                                append: false,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Моя волна: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::LoadHome => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let data = client.home_feed().await;
+                    if let Ok(json) = serde_json::to_string(&UiOutEvent::HomeFeed { data }) {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                });
+            }
+            IpcCommand::Search { query } => {
+                let q = query.trim().to_string();
+                if q.is_empty() {
+                    return;
+                }
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.search_all(&q).await {
+                        Ok(data) => {
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::SearchAll { data })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Ошибка поиска: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::PlayQueue {
+                tracks,
+                index,
+                source,
+            } => {
+                if index >= tracks.len() {
+                    return;
+                }
+                self.queue = tracks;
+                self.queue_index = Some(index);
+                self.queue_source = source;
+                self.emit_queue();
+                self.start_current_track();
+            }
+            IpcCommand::PlayQueueIndex { index } => {
+                if index < self.queue.len() {
+                    self.queue_index = Some(index);
+                    self.start_current_track();
+                }
+            }
+            IpcCommand::LoadLyrics { track_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let lyrics = match client.track_lyrics(&track_id).await {
+                        Ok(l) => l,
+                        Err(_) => api::TrackLyricsData {
+                            track_id,
+                            synced: false,
+                            lines: Vec::new(),
+                            writers: Vec::new(),
+                            major: None,
+                        },
+                    };
+                    if let Ok(json) = serde_json::to_string(&UiOutEvent::TrackLyrics { lyrics }) {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                });
+            }
+            IpcCommand::TogglePlay => {
+                if let Some(ref p) = self.player {
+                    let st = p.state();
+                    if st.is_loaded {
+                        if st.is_paused {
+                            p.resume();
+                        } else {
+                            p.pause();
+                        }
+                        let updated = p.state();
+                        self.emit(&UiOutEvent::PlaybackTick {
+                            position_secs: updated.position_secs,
+                            is_loaded: updated.is_loaded,
+                            is_paused: updated.is_paused,
+                        });
+                    } else if !self.queue.is_empty() {
+                        self.start_current_track();
+                    }
+                }
+            }
+            IpcCommand::NextTrack => {
+                self.next_track(false);
+            }
+            IpcCommand::PrevTrack => {
+                self.prev_track();
+            }
+            IpcCommand::ToggleShuffle => {
+                self.shuffle = !self.shuffle;
+                self.emit(&UiOutEvent::ModesUpdated {
+                    shuffle: self.shuffle,
+                    repeat: self.repeat,
+                });
+            }
+            IpcCommand::CycleRepeat => {
+                self.repeat = match self.repeat {
+                    RepeatMode::Off => RepeatMode::All,
+                    RepeatMode::All => RepeatMode::One,
+                    RepeatMode::One => RepeatMode::Off,
+                };
+                self.emit(&UiOutEvent::ModesUpdated {
+                    shuffle: self.shuffle,
+                    repeat: self.repeat,
+                });
+            }
+            IpcCommand::Seek { secs } => {
+                if let Some(ref p) = self.player {
+                    p.seek(secs);
+                    let st = p.state();
+                    self.emit(&UiOutEvent::PlaybackTick {
+                        position_secs: secs.max(0.0),
+                        is_loaded: st.is_loaded,
+                        is_paused: st.is_paused,
+                    });
+                }
+            }
+            IpcCommand::SetVolume { vol } => {
+                let v = vol.clamp(0.0, 1.0);
+                self.config.volume = v;
+                if let Some(ref p) = self.player {
+                    p.set_volume(v);
+                }
+                save_config(&self.config);
+            }
+            IpcCommand::ToggleLike { track_id } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let currently_liked = self.liked_ids.contains(&track_id);
+                let next_liked = !currently_liked;
+                if next_liked {
+                    self.liked_ids.insert(track_id.clone());
+                } else {
+                    self.liked_ids.remove(&track_id);
+                }
+                self.emit(&UiOutEvent::LikeToggled {
+                    track_id: &track_id,
+                    liked: next_liked,
+                });
+
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let res = if currently_liked {
+                        client.unlike_track(acc.uid, &track_id).await
+                    } else {
+                        client.like_track(acc.uid, &track_id).await
+                    };
+                    if let Err(e) = res {
+                        let _ = proxy.send_event(AppEvent::RollbackTrackLike(track_id, currently_liked));
+                        let msg = format!("Не удалось обновить лайк: {e}");
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    }
+                });
+            }
+            IpcCommand::WaveDislike => {
+                let Some(idx) = self.queue_index else {
+                    return;
+                };
+                let Some(track) = self.queue.get(idx).cloned() else {
+                    return;
+                };
+                if let Some(ref client) = self.client {
+                    if self.queue_source == "wave" && !self.wave_batch_id.is_empty() {
+                        let c = Arc::clone(client);
+                        let bid = self.wave_batch_id.clone();
+                        let tid = track.id.clone();
+                        self.rt.spawn(async move {
+                            let _ = c.wave_feedback(&bid, "dislike", Some(&tid), None).await;
+                        });
+                    }
+                }
+                if self.queue.len() > 1 {
+                    self.queue.remove(idx);
+                    self.queue_index = Some(idx % self.queue.len());
+                    self.emit_queue();
+                    self.start_current_track();
+                } else {
+                    self.fetch_wave(false, None);
+                }
+            }
+            IpcCommand::LoadArtist { artist_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let liked = self.liked_artist_ids.contains(&artist_id);
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.artist_page(&artist_id).await {
+                        Ok(artist) => {
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::ArtistPage {
+                                artist,
+                                liked,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось загрузить исполнителя: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::LoadAlbum { album_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let liked = self.liked_album_ids.contains(&album_id);
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.album_with_tracks(&album_id).await {
+                        Ok(album) => {
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::AlbumPage { album, liked })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось загрузить альбом: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::PlayArtistWave { artist_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.station_tracks(&format!("artist:{artist_id}"), None).await {
+                        Ok((_batch_id, tracks)) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if !views.is_empty() {
+                                let _ = proxy.send_event(AppEvent::StartCustomWave("artist".to_string(), views));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Волна по артисту: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::PlayStation { station_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.station_tracks(&station_id, None).await {
+                        Ok((batch_id, tracks)) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if !views.is_empty() {
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                                    batch_id: &batch_id,
+                                    tracks: views.clone(),
+                                    append: false,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                                let _ = proxy.send_event(AppEvent::StartCustomWave(
+                                    format!("station:{station_id}"),
+                                    views,
+                                ));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Подборка: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::ToggleLikeArtist { artist_id } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let currently_liked = self.liked_artist_ids.contains(&artist_id);
+                let next_liked = !currently_liked;
+                if next_liked {
+                    self.liked_artist_ids.insert(artist_id.clone());
+                } else {
+                    self.liked_artist_ids.remove(&artist_id);
+                }
+                self.emit(&UiOutEvent::ArtistLikeToggled {
+                    artist_id: &artist_id,
+                    liked: next_liked,
+                });
+
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let res = if currently_liked {
+                        client.unlike_artist(acc.uid, &artist_id).await
+                    } else {
+                        client.like_artist(acc.uid, &artist_id).await
+                    };
+                    if let Err(e) = res {
+                        let _ = proxy.send_event(AppEvent::RollbackArtistLike(artist_id, currently_liked));
+                        let msg = format!("Подписка на артиста: {e}");
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    } else {
+                        let artists = client.liked_artists(acc.uid).await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedArtists { artists })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    }
+                });
+            }
+            IpcCommand::ToggleLikeAlbum { album_id } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let currently_liked = self.liked_album_ids.contains(&album_id);
+                let next_liked = !currently_liked;
+                if next_liked {
+                    self.liked_album_ids.insert(album_id.clone());
+                } else {
+                    self.liked_album_ids.remove(&album_id);
+                }
+                self.emit(&UiOutEvent::AlbumLikeToggled {
+                    album_id: &album_id,
+                    liked: next_liked,
+                });
+
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let res = if currently_liked {
+                        client.unlike_album(acc.uid, &album_id).await
+                    } else {
+                        client.like_album(acc.uid, &album_id).await
+                    };
+                    if let Err(e) = res {
+                        let _ = proxy.send_event(AppEvent::RollbackAlbumLike(album_id, currently_liked));
+                        let msg = format!("Альбом: {e}");
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    } else {
+                        let albums = client.liked_albums(acc.uid).await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedAlbums { albums })
+                        {
+                            let _ = proxy.send_event(AppEvent::PushUi(json));
+                        }
+                    }
+                });
+            }
+            IpcCommand::CreatePlaylist { title } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let trimmed = title.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_create(acc.uid, &trimmed).await {
+                        Ok(playlist) => {
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::PlaylistCreated { playlist })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(pls) = client.playlists(acc.uid).await {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось создать плейлист: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::DeletePlaylist { kind } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_delete(acc.uid, kind).await {
+                        Ok(()) => {
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::PlaylistDeleted { kind })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(pls) = client.playlists(acc.uid).await {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Не удалось удалить плейлист: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::RenamePlaylist { kind, title } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let trimmed = title.trim().to_string();
+                if trimmed.is_empty() {
+                    return;
+                }
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_rename(acc.uid, kind, &trimmed).await {
+                        Ok(pl) => {
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::PlaylistRenamed {
+                                kind,
+                                title: pl.title,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(pls) = client.playlists(acc.uid).await {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Переименование плейлиста: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::AddTrackToPlaylist {
+                kind,
+                track_id,
+                album_id,
+            } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client
+                        .playlist_insert_track(acc.uid, kind, &track_id, album_id.as_deref())
+                        .await
+                    {
+                        Ok(tracks) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            let count = views.len();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::PlaylistTracks {
+                                kind,
+                                tracks: views,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::PlaylistTrackAdded {
+                                    kind,
+                                    track_count: count,
+                                })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(pls) = client.playlists(acc.uid).await {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Добавление в плейлист: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::RemoveTrackFromPlaylist { kind, index } => {
+                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.playlist_delete_track(acc.uid, kind, index).await {
+                        Ok(tracks) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if let Ok(json) = serde_json::to_string(&UiOutEvent::PlaylistTracks {
+                                kind,
+                                tracks: views,
+                            }) {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                            if let Ok(pls) = client.playlists(acc.uid).await {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Удаление из плейлиста: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::QueueInsertNext { track } => {
+                if self.queue.is_empty() {
+                    self.queue = vec![track];
+                    self.queue_index = Some(0);
+                    self.queue_source = "custom".to_string();
+                    self.emit_queue();
+                    self.start_current_track();
+                } else {
+                    let insert_at = self
+                        .queue_index
+                        .map(|i| (i + 1).min(self.queue.len()))
+                        .unwrap_or(self.queue.len());
+                    self.queue.insert(insert_at, track);
+                    self.emit_queue();
+                }
+            }
+            IpcCommand::QueueAppend { track } => {
+                if self.queue.is_empty() {
+                    self.queue = vec![track];
+                    self.queue_index = Some(0);
+                    self.queue_source = "custom".to_string();
+                    self.emit_queue();
+                    self.start_current_track();
+                } else {
+                    self.queue.push(track);
+                    self.emit_queue();
+                }
+            }
+        }
+    }
+
+    fn login_with_token(&mut self, token: &str) {
+        let Ok(c) = YandexMusicClient::new(token.to_string()) else {
+            self.emit(&UiOutEvent::LoginError {
+                message: "Не удалось создать HTTP-клиент.",
+            });
+            return;
+        };
+        let client = Arc::new(c);
+        self.client = Some(Arc::clone(&client));
+        self.config.token = Some(token.to_string());
+        save_config(&self.config);
+
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            match client.account_status().await {
+                Ok(info) => {
+                    if let Ok(json) =
+                        serde_json::to_string(&UiOutEvent::LoggedIn { account: &info })
+                    {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                    // Load likes, playlists, and My Wave concurrently
+                    let c1 = Arc::clone(&client);
+                    let p1 = proxy.clone();
+                    let uid = info.uid;
+                    tokio::spawn(async move {
+                        match c1.liked_tracks(uid).await {
+                            Ok((tracks, ids)) => {
+                                let views: Vec<TrackView> =
+                                    tracks.iter().map(api::Track::to_view).collect();
+                                let liked_vec: Vec<String> = ids.into_iter().collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedTracks {
+                                    tracks: views,
+                                    liked_ids: liked_vec,
+                                }) {
+                                    let _ = p1.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Лайки: {e}");
+                                if let Ok(json) =
+                                    serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                                {
+                                    let _ = p1.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                    });
+
+                    let c2 = Arc::clone(&client);
+                    let p2 = proxy.clone();
+                    tokio::spawn(async move {
+                        match c2.playlists(uid).await {
+                            Ok(pls) => {
+                                let summaries: Vec<api::PlaylistSummary> =
+                                    pls.iter().map(api::PlaylistSummary::from).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                                    playlists: summaries,
+                                }) {
+                                    let _ = p2.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Плейлисты: {e}");
+                                if let Ok(json) =
+                                    serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                                {
+                                    let _ = p2.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                    });
+
+                    let c3 = Arc::clone(&client);
+                    let p3 = proxy.clone();
+                    tokio::spawn(async move {
+                        match c3.wave_tracks(None).await {
+                            Ok((batch_id, tracks)) => {
+                                let views: Vec<TrackView> =
+                                    tracks.iter().map(api::Track::to_view).collect();
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                                    batch_id: &batch_id,
+                                    tracks: views,
+                                    append: false,
+                                }) {
+                                    let _ = p3.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Моя волна: {e}");
+                                if let Ok(json) =
+                                    serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                                {
+                                    let _ = p3.send_event(AppEvent::PushUi(json));
+                                }
+                            }
+                        }
+                    });
+
+                    let c4 = Arc::clone(&client);
+                    let p4 = proxy.clone();
+                    tokio::spawn(async move {
+                        let artists = c4.liked_artists(uid).await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedArtists {
+                            artists,
+                        }) {
+                            let _ = p4.send_event(AppEvent::PushUi(json));
+                        }
+                    });
+
+                    let c5 = Arc::clone(&client);
+                    let p5 = proxy.clone();
+                    tokio::spawn(async move {
+                        let stations = c5.rotor_stations().await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::Stations { stations }) {
+                            let _ = p5.send_event(AppEvent::PushUi(json));
+                        }
+                    });
+
+                    let c6 = Arc::clone(&client);
+                    let p6 = proxy.clone();
+                    tokio::spawn(async move {
+                        let albums = c6.liked_albums(uid).await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedAlbums { albums }) {
+                            let _ = p6.send_event(AppEvent::PushUi(json));
+                        }
+                    });
+
+                    let c7 = Arc::clone(&client);
+                    let p7 = proxy.clone();
+                    tokio::spawn(async move {
+                        let data = c7.home_feed().await;
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::HomeFeed { data }) {
+                            let _ = p7.send_event(AppEvent::PushUi(json));
+                        }
+                    });
+                }
+                Err(e) => {
+                    let msg = format!("Ошибка входа: {e}");
+                    if let Ok(json) =
+                        serde_json::to_string(&UiOutEvent::LoginError { message: &msg })
+                    {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                }
+            }
+        });
+    }
+
+    fn fetch_wave(&self, append: bool, queue_tail: Option<String>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            match client.wave_tracks(queue_tail.as_deref()).await {
+                Ok((batch_id, tracks)) => {
+                    let views: Vec<TrackView> = tracks.iter().map(api::Track::to_view).collect();
+                    if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                        batch_id: &batch_id,
+                        tracks: views,
+                        append,
+                    }) {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("Моя волна: {e}");
+                    if let Ok(json) =
+                        serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                    {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                }
+            }
+        });
+    }
+
+    fn start_current_track(&mut self) {
+        let Some(idx) = self.queue_index else {
+            return;
+        };
+        let Some(track) = self.queue.get(idx).cloned() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+
+        let tid = track.id.clone();
+        self.loading_track_id = Some(tid.clone());
+        self.emit(&UiOutEvent::NowPlaying {
+            track: &track,
+            index: idx,
+            queue_len: self.queue.len(),
+            loading: true,
+        });
+
+        if self.queue_source == "wave" && !self.wave_batch_id.is_empty() {
+            let c = Arc::clone(&client);
+            let bid = self.wave_batch_id.clone();
+            let track_id_fb = tid.clone();
+            self.rt.spawn(async move {
+                let _ = c
+                    .wave_feedback(&bid, "trackStarted", Some(&track_id_fb), None)
+                    .await;
+            });
+            if idx + 2 >= self.queue.len() {
+                let tail = self.queue.last().map(|t| t.id.clone());
+                self.fetch_wave(true, tail);
+            }
+        }
+
+        if track.artist_cover.is_none() {
+            if let Some(aid) = track.artist_id.clone() {
+                let c_art = Arc::clone(&client);
+                let tid_art = tid.clone();
+                let proxy_art = self.proxy.clone();
+                self.rt.spawn(async move {
+                    if let Some(cover_url) = c_art.artist_cover(&aid).await {
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::ArtistVisual {
+                            track_id: &tid_art,
+                            artist_cover: &cover_url,
+                        }) {
+                            let _ = proxy_art.send_event(AppEvent::PushUi(json));
+                        }
+                    }
+                });
+            }
+        }
+
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            match client.track_stream_url(&tid).await {
+                Ok(url) => match client.download_bytes(&url).await {
+                    Ok(bytes) => {
+                        let _ = proxy.send_event(AppEvent::TrackAudioReady(tid, bytes));
+                    }
+                    Err(e) => {
+                        let _ = proxy.send_event(AppEvent::TrackLoadFailed(e));
+                    }
+                },
+                Err(e) => {
+                    let _ = proxy.send_event(AppEvent::TrackLoadFailed(e));
+                }
+            }
+        });
+    }
+
+    fn next_rand_index(&mut self, len: usize, current: Option<usize>) -> usize {
+        if len <= 1 {
+            return 0;
+        }
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x.max(1);
+        let mut idx = (x as usize) % len;
+        if Some(idx) == current {
+            idx = (idx + 1) % len;
+        }
+        idx
+    }
+
+    fn next_track(&mut self, auto_advance: bool) {
+        if self.queue.is_empty() {
+            return;
+        }
+        if auto_advance && self.repeat == RepeatMode::One {
+            self.start_current_track();
+            return;
+        }
+        let next = if self.shuffle && self.queue.len() > 1 {
+            self.next_rand_index(self.queue.len(), self.queue_index)
+        } else {
+            match self.queue_index {
+                Some(i) if i + 1 < self.queue.len() => i + 1,
+                _ => {
+                    if auto_advance && self.repeat == RepeatMode::Off && self.queue_source != "wave"
+                    {
+                        return;
+                    }
+                    0
+                }
+            }
+        };
+        self.queue_index = Some(next);
+        self.start_current_track();
+    }
+
+    fn prev_track(&mut self) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let prev = match self.queue_index {
+            Some(i) if i > 0 => i - 1,
+            _ => self.queue.len().saturating_sub(1),
+        };
+        self.queue_index = Some(prev);
+        self.start_current_track();
+    }
+}
+
+fn extract_token(input: &str) -> String {
+    let trimmed = input.trim();
+    if let Some(idx) = trimmed.find("access_token=") {
+        let rest = &trimmed[idx + "access_token=".len()..];
+        let end = rest.find('&').unwrap_or(rest.len());
+        return rest[..end].to_string();
+    }
+    trimmed.to_string()
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_allowed_cover_url(query: Option<&str>) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some(raw_val) = pair.strip_prefix("u=") {
+            let decoded = percent_decode(raw_val);
+            if decoded.starts_with("https://avatars.yandex.net/")
+                || decoded.starts_with("https://avatars.mds.yandex.net/")
+            {
+                return Some(decoded);
+            }
+        }
+    }
+    None
+}
+
+fn serve_ui_asset(path: &str) -> Response<Cow<'static, [u8]>> {
+    let clean = path.trim_start_matches('/');
+    let (mime, bytes): (&str, &'static [u8]) = match clean {
+        "" | "index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
+        "tokens.css" => ("text/css; charset=utf-8", include_bytes!("../ui/tokens.css")),
+        "base.css" => ("text/css; charset=utf-8", include_bytes!("../ui/base.css")),
+        "app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
+        "app.js" => (
+            "application/javascript; charset=utf-8",
+            include_bytes!("../ui/app.js"),
+        ),
+        _ => ("text/plain; charset=utf-8", b"Not found"),
+    };
+
+    Response::builder()
+        .status(if mime.starts_with("text/plain") { 404 } else { 200 })
+        .header(CONTENT_TYPE, mime)
+        .body(Cow::Borrowed(bytes))
+        .unwrap()
+}
+
+#[cfg(target_os = "windows")]
+fn apply_dark_titlebar(window: &Window) {
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            dw_attribute: u32,
+            pv_attribute: *const u32,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+    let hwnd = window.hwnd();
+    let dark: u32 = 1;
+    let caption_color: u32 = 0x0007_0707; // COLORREF BGR for #070707
+    let border_color: u32 = 0x001c_1c1c;
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 35, &caption_color, 4);
+        let _ = DwmSetWindowAttribute(hwnd, 34, &border_color, 4);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_dark_titlebar(_window: &Window) {}
+
+fn open_oauth_window(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
+    web_context: &mut WebContext,
+    proxy: EventLoopProxy<AppEvent>,
+) -> Option<(Window, WebView, WindowId)> {
+    let win = WindowBuilder::new()
+        .with_title("Вход через Яндекс")
+        .with_inner_size(LogicalSize::new(480.0, 680.0))
+        .build(event_loop)
+        .ok()?;
+    apply_dark_titlebar(&win);
+    let id = win.id();
+
+    let nav_proxy = proxy.clone();
+    let ipc_proxy = proxy.clone();
+
+    let init_script = r#"
+        (function() {
+            function scan() {
+                var raw = location.href + '&' + location.hash;
+                var m = raw.match(/access_token=([^&\s#]+)/);
+                if (m && m[1] && window.ipc) {
+                    window.ipc.postMessage(m[1]);
+                }
+            }
+            scan();
+            window.addEventListener('hashchange', scan);
+            setInterval(scan, 200);
+        })();
+    "#;
+
+    let webview = WebViewBuilder::with_web_context(web_context)
+        .with_url(OAUTH_URL)
+        .with_initialization_script(init_script)
+        .with_navigation_handler(move |url| {
+            if let Some(idx) = url.find("access_token=") {
+                let rest = &url[idx + "access_token=".len()..];
+                let end = rest.find('&').unwrap_or(rest.len());
+                let tok = rest[..end].to_string();
+                if !tok.is_empty() {
+                    let _ = nav_proxy.send_event(AppEvent::OAuthTokenCaptured(tok));
+                    return false;
+                }
+            }
+            true
+        })
+        .with_ipc_handler(move |req| {
+            let tok = req.body().trim().to_string();
+            if !tok.is_empty() {
+                let _ = ipc_proxy.send_event(AppEvent::OAuthTokenCaptured(tok));
+            }
+        })
+        .build(&win)
+        .ok()?;
+
+    Some((win, webview, id))
+}
+
+fn main() {
+    let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
+    let proxy = event_loop.create_proxy();
+
+    let web_data_dir = dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("yamrust")
+        .join("webview");
+    let _ = std::fs::create_dir_all(&web_data_dir);
+    let mut web_context = WebContext::new(Some(web_data_dir));
+
+    let main_window = WindowBuilder::new()
+        .with_title("YamRust")
+        .with_inner_size(LogicalSize::new(1180.0, 760.0))
+        .with_min_inner_size(LogicalSize::new(820.0, 560.0))
+        .build(&event_loop)
+        .expect("Failed to create window");
+    apply_dark_titlebar(&main_window);
+    let main_window_id = main_window.id();
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+        .expect("Failed to create tokio runtime");
+    let rt_handle = rt.handle().clone();
+    let cover_http = reqwest::Client::builder()
+        .user_agent("Yandex-Music-API")
+        .build()
+        .ok();
+
+    let config = load_config();
+    let (player, player_error) = match AudioPlayer::new() {
+        Ok(p) => (Some(p), None),
+        Err(e) => (None, Some(e)),
+    };
+
+    let state = Arc::new(Mutex::new(AppState {
+        rt,
+        proxy: proxy.clone(),
+        config,
+        client: None,
+        account: None,
+        player,
+        player_error,
+        liked_ids: HashSet::new(),
+        liked_artist_ids: HashSet::new(),
+        liked_album_ids: HashSet::new(),
+        queue: Vec::new(),
+        queue_index: None,
+        queue_source: String::new(),
+        wave_batch_id: String::new(),
+        loading_track_id: None,
+        shuffle: false,
+        repeat: RepeatMode::Off,
+        rng_state: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64 | 1)
+            .unwrap_or(0x9e37_79b9_7f4a_7c15),
+    }));
+
+    // Background playback progress ticker
+    {
+        let state_tick = Arc::clone(&state);
+        let proxy_tick = proxy.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(250));
+            if let Ok(st) = state_tick.lock() {
+                if let Some(ref p) = st.player {
+                    let audio = p.state();
+                    if audio.track_finished {
+                        p.clear_finished();
+                        let _ = proxy_tick.send_event(AppEvent::AutoNextTrack);
+                    } else if audio.is_loaded {
+                        st.emit(&UiOutEvent::PlaybackTick {
+                            position_secs: audio.position_secs,
+                            is_loaded: audio.is_loaded,
+                            is_paused: audio.is_paused,
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    let ipc_state = Arc::clone(&state);
+    let main_webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_asynchronous_custom_protocol("yamrust".into(), move |_id, request, responder| {
+            let path = request.uri().path();
+            if path == "/cover" {
+                let target = extract_allowed_cover_url(request.uri().query());
+                let Some(url) = target else {
+                    responder.respond(
+                        Response::builder()
+                            .status(403)
+                            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(Cow::Borrowed(b"Forbidden cover host" as &[u8]))
+                            .unwrap(),
+                    );
+                    return;
+                };
+                let Some(client) = cover_http.clone() else {
+                    responder.respond(
+                        Response::builder()
+                            .status(500)
+                            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                            .body(Cow::Borrowed(b"HTTP client unavailable" as &[u8]))
+                            .unwrap(),
+                    );
+                    return;
+                };
+                rt_handle.spawn(async move {
+                    match client.get(&url).send().await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let ctype = resp
+                                .headers()
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("image/jpeg")
+                                .to_string();
+                            match resp.bytes().await {
+                                Ok(bytes) => {
+                                    responder.respond(
+                                        Response::builder()
+                                            .status(200)
+                                            .header(CONTENT_TYPE, ctype)
+                                            .header("Access-Control-Allow-Origin", "*")
+                                            .header("Cache-Control", "public, max-age=3600")
+                                            .body(Cow::Owned(bytes.to_vec()))
+                                            .unwrap(),
+                                    );
+                                }
+                                Err(_) => {
+                                    responder.respond(
+                                        Response::builder()
+                                            .status(502)
+                                            .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                                            .body(Cow::Borrowed(b"Failed reading cover" as &[u8]))
+                                            .unwrap(),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            responder.respond(
+                                Response::builder()
+                                    .status(502)
+                                    .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+                                    .body(Cow::Borrowed(b"Cover fetch failed" as &[u8]))
+                                    .unwrap(),
+                            );
+                        }
+                    }
+                });
+            } else {
+                responder.respond(serve_ui_asset(path));
+            }
+        })
+        .with_url("yamrust://localhost/index.html")
+        .with_ipc_handler(move |req| {
+            if let Ok(mut st) = ipc_state.lock() {
+                st.handle_ipc(req.body());
+            }
+        })
+        .build(&main_window)
+        .expect("Failed to build WebView");
+
+    let mut oauth_win: Option<(Window, WebView, WindowId)> = None;
+
+    event_loop.run(move |event, elwt, control_flow| {
+        *control_flow = ControlFlow::Wait;
+
+        match event {
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if window_id == main_window_id {
+                    *control_flow = ControlFlow::Exit;
+                } else if let Some((_, _, oid)) = &oauth_win {
+                    if *oid == window_id {
+                        oauth_win = None;
+                    }
+                }
+            }
+            Event::UserEvent(app_ev) => match app_ev {
+                AppEvent::PushUi(json) => {
+                    // Intercept LoggedIn / WaveTracks to mirror state in Rust
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("logged_in") {
+                            if let Some(acc) = val.get("account") {
+                                if let (Some(uid), Some(name), Some(plus)) = (
+                                    acc.get("uid").and_then(|v| v.as_u64()),
+                                    acc.get("display_name").and_then(|v| v.as_str()),
+                                    acc.get("has_plus").and_then(|v| v.as_bool()),
+                                ) {
+                                    if let Ok(mut st) = state.lock() {
+                                        st.account = Some(api::AccountInfo {
+                                            uid,
+                                            display_name: name.to_string(),
+                                            has_plus: plus,
+                                        });
+                                    }
+                                }
+                            }
+                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_tracks") {
+                            if let Some(arr) = val.get("liked_ids").and_then(|v| v.as_array()) {
+                                if let Ok(mut st) = state.lock() {
+                                    st.liked_ids = arr
+                                        .iter()
+                                        .filter_map(|v| v.as_str().map(str::to_string))
+                                        .collect();
+                                }
+                            }
+                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_artists") {
+                            if let Some(arr) = val.get("artists").and_then(|v| v.as_array()) {
+                                if let Ok(mut st) = state.lock() {
+                                    st.liked_artist_ids = arr
+                                        .iter()
+                                        .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                                        .collect();
+                                }
+                            }
+                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_albums") {
+                            if let Some(arr) = val.get("albums").and_then(|v| v.as_array()) {
+                                if let Ok(mut st) = state.lock() {
+                                    st.liked_album_ids = arr
+                                        .iter()
+                                        .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                                        .collect();
+                                }
+                            }
+                        } else if val.get("type").and_then(|v| v.as_str()) == Some("wave_tracks") {
+                            if let (Some(bid), Some(arr), Some(append)) = (
+                                val.get("batch_id").and_then(|v| v.as_str()),
+                                val.get("tracks").and_then(|v| v.as_array()),
+                                val.get("append").and_then(|v| v.as_bool()),
+                            ) {
+                                if let Ok(mut st) = state.lock() {
+                                    st.wave_batch_id = bid.to_string();
+                                    if st.queue_source == "wave" {
+                                        if let Ok(list) = serde_json::from_value::<Vec<TrackView>>(
+                                            serde_json::Value::Array(arr.clone()),
+                                        ) {
+                                            if append {
+                                                st.queue.extend(list);
+                                            } else {
+                                                st.queue = list;
+                                                st.queue_index = None;
+                                            }
+                                            st.emit_queue();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let js = format!("window.__yamEvent && window.__yamEvent({json});");
+                    let _ = main_webview.evaluate_script(&js);
+                }
+                AppEvent::OpenOAuthWindow => {
+                    if oauth_win.is_none() {
+                        oauth_win = open_oauth_window(elwt, &mut web_context, proxy.clone());
+                    } else if let Some((ref w, _, _)) = oauth_win {
+                        w.set_focus();
+                    }
+                }
+                AppEvent::OAuthTokenCaptured(token) => {
+                    oauth_win = None;
+                    if let Ok(mut st) = state.lock() {
+                        st.login_with_token(&token);
+                    }
+                }
+                AppEvent::TrackAudioReady(tid, bytes) => {
+                    if let Ok(mut st) = state.lock() {
+                        if st.loading_track_id.as_deref() == Some(&tid) {
+                            st.loading_track_id = None;
+                            let vol = st.config.volume;
+                            if let Some(ref p) = st.player {
+                                p.play_bytes(bytes, vol);
+                            }
+                            if let (Some(idx), Some(track)) = (
+                                st.queue_index,
+                                st.queue_index.and_then(|i| st.queue.get(i).cloned()),
+                            ) {
+                                st.emit(&UiOutEvent::NowPlaying {
+                                    track: &track,
+                                    index: idx,
+                                    queue_len: st.queue.len(),
+                                    loading: false,
+                                });
+                                st.emit(&UiOutEvent::PlaybackTick {
+                                    position_secs: 0.0,
+                                    is_loaded: true,
+                                    is_paused: false,
+                                });
+                            }
+                        }
+                    }
+                }
+                AppEvent::TrackLoadFailed(err) => {
+                    if let Ok(mut st) = state.lock() {
+                        st.loading_track_id = None;
+                        let msg = format!("Не удалось воспроизвести трек: {err}");
+                        st.emit(&UiOutEvent::Error { message: &msg });
+                    }
+                }
+                AppEvent::AutoNextTrack => {
+                    if let Ok(mut st) = state.lock() {
+                        if st.loading_track_id.is_none() && !st.queue.is_empty() {
+                            st.next_track(true);
+                        }
+                    }
+                }
+                AppEvent::StartPlaylistQueue(views) => {
+                    if let Ok(mut st) = state.lock() {
+                        if !views.is_empty() {
+                            st.queue = views;
+                            st.queue_index = Some(0);
+                            st.queue_source = "playlist".to_string();
+                            st.emit_queue();
+                            st.start_current_track();
+                        }
+                    }
+                }
+                AppEvent::StartCustomWave(source, views) => {
+                    if let Ok(mut st) = state.lock() {
+                        if !views.is_empty() {
+                            st.queue = views;
+                            st.queue_index = Some(0);
+                            st.queue_source = source;
+                            st.emit_queue();
+                            st.start_current_track();
+                        }
+                    }
+                }
+                AppEvent::RollbackTrackLike(tid, prev_liked) => {
+                    if let Ok(mut st) = state.lock() {
+                        if prev_liked {
+                            st.liked_ids.insert(tid.clone());
+                        } else {
+                            st.liked_ids.remove(&tid);
+                        }
+                        st.emit(&UiOutEvent::LikeToggled {
+                            track_id: &tid,
+                            liked: prev_liked,
+                        });
+                    }
+                }
+                AppEvent::RollbackArtistLike(aid, prev_liked) => {
+                    if let Ok(mut st) = state.lock() {
+                        if prev_liked {
+                            st.liked_artist_ids.insert(aid.clone());
+                        } else {
+                            st.liked_artist_ids.remove(&aid);
+                        }
+                        st.emit(&UiOutEvent::ArtistLikeToggled {
+                            artist_id: &aid,
+                            liked: prev_liked,
+                        });
+                    }
+                }
+                AppEvent::RollbackAlbumLike(aid, prev_liked) => {
+                    if let Ok(mut st) = state.lock() {
+                        if prev_liked {
+                            st.liked_album_ids.insert(aid.clone());
+                        } else {
+                            st.liked_album_ids.remove(&aid);
+                        }
+                        st.emit(&UiOutEvent::AlbumLikeToggled {
+                            album_id: &aid,
+                            liked: prev_liked,
+                        });
+                    }
+                }
+            },
+            _ => {}
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_token() {
+        assert_eq!(extract_token("  y0_AgAAAA123  "), "y0_AgAAAA123");
+        assert_eq!(
+            extract_token("https://music.yandex.ru/#access_token=y0_AgAAAA123&token_type=bearer&expires_in=31536000"),
+            "y0_AgAAAA123"
+        );
+    }
+
+    #[test]
+    fn test_extract_allowed_cover_url() {
+        let valid = extract_allowed_cover_url(Some(
+            "u=https%3A%2F%2Favatars.yandex.net%2Fget-music-content%2F123%2Fabc%2F100x100",
+        ));
+        assert_eq!(
+            valid.as_deref(),
+            Some("https://avatars.yandex.net/get-music-content/123/abc/100x100")
+        );
+        assert!(extract_allowed_cover_url(Some("u=https%3A%2F%2Fexample.com%2Fx.jpg")).is_none());
+    }
+}

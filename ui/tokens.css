@@ -1,0 +1,108 @@
+:root {
+  color-scheme: dark;
+  --space-3xs: 2px;
+  --space-2xs: 4px;
+  --space-xs: 8px;
+  --space-sm: 12px;
+  --space-md: 16px;
+  --space-lg: 24px;
+  --space-xl: 40px;
+  --space-2xl: 64px;
+  --space-3xl: 96px;
+  --space-4xl: 144px;
+
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-md: 1rem;
+  --text-lg: 1.2rem;
+  --text-xl: 1.5rem;
+  --text-2xl: 2rem;
+  --text-3xl: 2.5rem;
+  --text-display-s: 1.75rem;
+  --text-display: 2.5rem;
+  --text-section: 1.375rem;
+  --text-title: 1rem;
+  --text-lead: 1.0625rem;
+
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-in: cubic-bezier(0.7, 0, 0.84, 0);
+  --ease-in-out: cubic-bezier(0.65, 0, 0.35, 1);
+  --dur-micro: 150ms;
+  --dur-short: 260ms;
+  --dur-long: 420ms;
+
+  --container: 1440px;
+  --gutter: 32px;
+  --gap-columns: 24px;
+  --section-gap-s: 80px;
+  --section-gap: 120px;
+  --section-gap-l: 144px;
+
+  --z-base: 1;
+  --z-raised: 10;
+  --z-dropdown: 100;
+  --z-sticky: 200;
+  --z-sticky-nav: 300;
+  --z-modal: 400;
+  --z-toast: 500;
+  --z-tooltip: 600;
+
+  /* Strictly Achromatic Monochrome (chroma = 0) */
+  --color-paper: oklch(11% 0 0);
+  --color-paper-2: oklch(16% 0 0);
+  --color-paper-3: oklch(21% 0 0);
+  --color-paper-4: oklch(26% 0 0);
+  --color-ink: oklch(96% 0 0);
+  --color-ink-2: oklch(72% 0 0);
+  --color-muted: oklch(52% 0 0);
+  --color-rule: oklch(100% 0 0 / 0.1);
+  --color-rule-2: oklch(100% 0 0 / 0.24);
+
+  /* Inverse White Accent */
+  --color-accent: oklch(96% 0 0);
+  --color-accent-deep: oklch(99% 0 0);
+  --color-accent-soft: oklch(100% 0 0 / 0.1);
+  --color-accent-ink: oklch(11% 0 0);
+  --color-focus: oklch(96% 0 0);
+
+  --color-error: oklch(68% 0.18 25);
+  --color-success: oklch(72% 0.12 150);
+
+  /* Floating Glass Surfaces */
+  --color-glass: oklch(17% 0 0 / 0.74);
+  --color-glass-strong: oklch(21% 0 0 / 0.84);
+  --color-glass-hover: oklch(28% 0 0 / 0.88);
+  --color-glass-top: inset 0 1px 0 oklch(100% 0 0 / 0.12);
+  --color-scrim: oklch(10% 0 0 / 0.62);
+  --color-ring-inset: oklch(100% 0 0 / 0.1);
+  --color-track-rail: oklch(100% 0 0 / 0.16);
+  --color-row-hover: oklch(100% 0 0 / 0.055);
+  --color-row-active: oklch(100% 0 0 / 0.1);
+  --color-bloom: oklch(100% 0 0 / 0.035);
+  --color-accent-glow: oklch(100% 0 0 / 0.18);
+  --wave-rgb: 210, 214, 222;
+  --tint-0: oklch(26% 0.04 250);
+  --tint-1: oklch(26% 0.04 20);
+  --tint-2: oklch(26% 0.04 160);
+  --tint-3: oklch(26% 0.04 290);
+  --tint-4: oklch(26% 0.04 60);
+  --tint-5: oklch(26% 0.04 210);
+
+  --font-display: "Golos Text", ui-sans-serif, system-ui, sans-serif;
+  --font-body: "Golos Text", ui-sans-serif, system-ui, sans-serif;
+  --font-outlier: "JetBrains Mono", ui-monospace, monospace;
+
+  --radius-card: 24px;
+  --radius-island: 28px;
+  --radius-media: 16px;
+  --radius-thumb: 10px;
+  --radius-pill: 999px;
+  --rule-hair: 1px;
+
+  --shadow-float: 0 20px 50px oklch(0% 0 0 / 0.7), 0 4px 14px oklch(0% 0 0 / 0.45);
+  --shadow-card: 0 16px 40px oklch(0% 0 0 / 0.48);
+  --shadow-accent: 0 10px 28px var(--color-accent-glow);
+  --shadow-thumb: 0 6px 16px oklch(0% 0 0 / 0.45);
+  --tracking-display: -0.03em;
+  --display-weight: 600;
+}
