@@ -43,4 +43,4 @@ $env:YAMRUST_SETUP_PAYLOAD = "$PWD\target\release\yamrust_payload.bin"
 cargo build --release --bin yamrust-setup
 ```
 
-Готовый установщик `YamRust-Setup.exe` (или отдельный `yamrust.exe`) можно скачать на странице [Releases](../../releases).
+Готовый установщик `YamRust-Setup.exe` можно скачать на странице [Releases](../../releases).

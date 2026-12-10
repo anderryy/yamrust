@@ -22,14 +22,64 @@ use wry::http::{header::CONTENT_TYPE, Response};
 use wry::{WebContext, WebView, WebViewBuilder};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-const APP_ICON_RGBA: &[u8] = include_bytes!("../assets/icon_64.rgba");
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/anderryy/yamrust/releases/latest";
 const OAUTH_URL: &str =
     "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
 
+/// Maps a relative UI or asset key to its expected path under `base`.
+fn disk_path_for_rel(base: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
+    if let Some(asset_rel) = rel.strip_prefix("assets/") {
+        if matches!(
+            asset_rel,
+            "logo.svg" | "icon_64.png" | "icon_256.png" | "icon_64.rgba"
+        ) {
+            return Some(base.join("assets").join(asset_rel));
+        }
+        return None;
+    }
+    if matches!(
+        rel,
+        "index.html" | "tokens.css" | "base.css" | "app.css" | "app.js"
+    ) {
+        return Some(base.join("ui").join(rel));
+    }
+    None
+}
+
+/// Reads a UI or brand asset from `ui/` or `assets/` next to the executable
+/// (falling back to `CARGO_MANIFEST_DIR` only in debug builds).
+fn read_disk_asset(rel: &str) -> Option<Vec<u8>> {
+    if rel.contains("..") {
+        return None;
+    }
+    if let Ok(exe_path) = std::env::current_exe() {
+        if let Some(exe_dir) = exe_path.parent() {
+            if let Some(p) = disk_path_for_rel(exe_dir, rel) {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    return Some(bytes);
+                }
+            }
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        if let Some(p) = disk_path_for_rel(manifest_dir, rel) {
+            if let Ok(bytes) = std::fs::read(&p) {
+                return Some(bytes);
+            }
+        }
+    }
+    None
+}
+
 fn make_app_icon() -> Option<Icon> {
-    Icon::from_rgba(APP_ICON_RGBA.to_vec(), 64, 64).ok()
+    let bytes = read_disk_asset("assets/icon_64.rgba")?;
+    if bytes.len() != 64 * 64 * 4 {
+        return None;
+    }
+    Icon::from_rgba(bytes, 64, 64).ok()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1836,55 +1886,42 @@ fn serve_ui_asset(path: &str) -> Response<Cow<'static, [u8]>> {
     let clean = path.trim_start_matches('/');
     let rel = if clean.is_empty() { "index.html" } else { clean };
 
-    if !rel.contains("..") {
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Some(exe_dir) = exe_path.parent() {
-                let disk_path = if let Some(asset_rel) = rel.strip_prefix("assets/") {
-                    if matches!(asset_rel, "logo.svg" | "icon_64.png" | "icon_256.png") {
-                        Some(exe_dir.join("assets").join(asset_rel))
-                    } else {
-                        None
-                    }
-                } else if matches!(
-                    rel,
-                    "index.html" | "tokens.css" | "base.css" | "app.css" | "app.js"
-                ) {
-                    Some(exe_dir.join("ui").join(rel))
-                } else {
-                    None
-                };
-                if let Some(p) = disk_path {
-                    if let Ok(bytes) = std::fs::read(&p) {
-                        return Response::builder()
-                            .status(200)
-                            .header(CONTENT_TYPE, mime_for_asset(rel))
-                            .body(Cow::Owned(bytes))
-                            .unwrap();
-                    }
-                }
-            }
+    if rel != "assets/icon_64.rgba" {
+        if let Some(bytes) = read_disk_asset(rel) {
+            return Response::builder()
+                .status(200)
+                .header(CONTENT_TYPE, mime_for_asset(rel))
+                .body(Cow::Owned(bytes))
+                .unwrap();
         }
     }
 
-    let (mime, bytes): (&str, &'static [u8]) = match rel {
-        "index.html" => ("text/html; charset=utf-8", include_bytes!("../ui/index.html")),
-        "tokens.css" => ("text/css; charset=utf-8", include_bytes!("../ui/tokens.css")),
-        "base.css" => ("text/css; charset=utf-8", include_bytes!("../ui/base.css")),
-        "app.css" => ("text/css; charset=utf-8", include_bytes!("../ui/app.css")),
-        "app.js" => (
-            "application/javascript; charset=utf-8",
-            include_bytes!("../ui/app.js"),
-        ),
-        "assets/logo.svg" => ("image/svg+xml", include_bytes!("../assets/logo.svg")),
-        "assets/icon_64.png" => ("image/png", include_bytes!("../assets/icon_64.png")),
-        "assets/icon_256.png" => ("image/png", include_bytes!("../assets/icon_256.png")),
-        _ => ("text/plain; charset=utf-8", b"Not found"),
-    };
+    if rel == "index.html" {
+        let html = r#"<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>YamRust</title>
+<style>
+body{margin:0;background:#0a0a0c;color:#f4f4f6;font-family:"Segoe UI",sans-serif;display:grid;place-items:center;height:100vh;padding:24px;box-sizing:border-box}
+.box{max-width:460px;background:#141418;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:24px;line-height:1.5}
+h1{margin:0 0 10px;font-size:18px}
+p{margin:0;font-size:13px;color:#b8b8c2}
+code{color:#fff}
+</style></head>
+<body><div class="box">
+<h1>Не найдены файлы интерфейса (ui/index.html)</h1>
+<p>Рядом с <code>yamrust.exe</code> должны находиться папки <code>ui</code> и <code>assets</code>. Переустановите приложение через <code>YamRust-Setup.exe</code>.</p>
+</div></body></html>"#;
+        return Response::builder()
+            .status(500)
+            .header(CONTENT_TYPE, "text/html; charset=utf-8")
+            .body(Cow::Borrowed(html.as_bytes()))
+            .unwrap();
+    }
 
     Response::builder()
-        .status(if mime.starts_with("text/plain") { 404 } else { 200 })
-        .header(CONTENT_TYPE, mime)
-        .body(Cow::Borrowed(bytes))
+        .status(404)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Cow::Borrowed(b"Not found".as_slice()))
         .unwrap()
 }
 

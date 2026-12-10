@@ -13,6 +13,7 @@ $files = @(
   @{ Src = "d:\yamrust\ui\app.js"; Rel = "ui/app.js" },
   @{ Src = "d:\yamrust\assets\icon.ico"; Rel = "assets/icon.ico" },
   @{ Src = "d:\yamrust\assets\icon_64.png"; Rel = "assets/icon_64.png" },
+  @{ Src = "d:\yamrust\assets\icon_64.rgba"; Rel = "assets/icon_64.rgba" },
   @{ Src = "d:\yamrust\assets\icon_256.png"; Rel = "assets/icon_256.png" },
   @{ Src = "d:\yamrust\assets\logo.svg"; Rel = "assets/logo.svg" }
 )
