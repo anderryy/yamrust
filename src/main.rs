@@ -22,6 +22,7 @@ use wry::http::{header::CONTENT_TYPE, Response};
 use wry::{WebContext, WebView, WebViewBuilder};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+const GITHUB_WEB_BASE: &str = "https://github.com/anderryy/yamrust";
 const GITHUB_RELEASES_URL: &str =
     "https://api.github.com/repos/anderryy/yamrust/releases/latest";
 const OAUTH_URL: &str =
@@ -1281,75 +1282,185 @@ impl AppState {
                         emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
                         return;
                     };
-                    let Ok(resp) = http
-                        .get(GITHUB_RELEASES_URL)
-                        .header("Accept", "application/vnd.github+json")
-                        .send()
-                        .await
+                    let Ok(no_redir) = reqwest::Client::builder()
+                        .user_agent(format!("YamRust/{APP_VERSION}"))
+                        .redirect(reqwest::redirect::Policy::none())
+                        .timeout(Duration::from_secs(12))
+                        .build()
                     else {
-                        emit_update("error", None, None, None, None, Some("Не удалось подключиться к GitHub"));
+                        emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
                         return;
                     };
-                    if !resp.status().is_success() {
+
+                    // Primary path: GitHub web /releases/latest redirect avoids the 60/hr unauthenticated API limit
+                    let latest_web_url = format!("{GITHUB_WEB_BASE}/releases/latest");
+                    let mut resolved_tag: Option<String> = None;
+                    let mut web_err: Option<String> = None;
+
+                    match no_redir.head(&latest_web_url).send().await {
+                        Ok(resp) => {
+                            if let Some(loc) = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                resolved_tag = extract_release_tag_from_url(loc);
+                            }
+                            if resolved_tag.is_none() {
+                                resolved_tag = extract_release_tag_from_url(resp.url().as_str());
+                            }
+                        }
+                        Err(e) => {
+                            web_err = Some(e.to_string());
+                        }
+                    }
+
+                    // Fallback to GET without redirect if HEAD had no tag
+                    if resolved_tag.is_none() {
+                        if let Ok(resp) = no_redir.get(&latest_web_url).send().await {
+                            if let Some(loc) = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                            {
+                                resolved_tag = extract_release_tag_from_url(loc);
+                            }
+                            if resolved_tag.is_none() {
+                                resolved_tag = extract_release_tag_from_url(resp.url().as_str());
+                            }
+                        }
+                    }
+
+                    // Last-resort fallback to GitHub REST API if web redirect did not return a tag
+                    let mut api_fallback_rel: Option<serde_json::Value> = None;
+                    if resolved_tag.is_none() {
+                        match http
+                            .get(GITHUB_RELEASES_URL)
+                            .header("Accept", "application/vnd.github+json")
+                            .send()
+                            .await
+                        {
+                            Ok(resp) if resp.status().is_success() => {
+                                if let Ok(rel) = resp.json::<serde_json::Value>().await {
+                                    resolved_tag = rel
+                                        .get("tag_name")
+                                        .and_then(|v| v.as_str())
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
+                                    api_fallback_rel = Some(rel);
+                                }
+                            }
+                            Ok(resp) => {
+                                emit_update(
+                                    "error",
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    Some(&format!("Не удалось проверить обновления (HTTP {})", resp.status())),
+                                );
+                                return;
+                            }
+                            Err(_) => {
+                                let msg = if web_err.is_some() {
+                                    "Не удалось подключиться к GitHub"
+                                } else {
+                                    "Не удалось определить последнюю версию на GitHub"
+                                };
+                                emit_update("error", None, None, None, None, Some(msg));
+                                return;
+                            }
+                        }
+                    }
+
+                    let Some(tag) = resolved_tag else {
                         emit_update(
                             "error",
                             None,
                             None,
                             None,
                             None,
-                            Some(&format!("GitHub API HTTP {}", resp.status())),
+                            Some("Релиз на GitHub ещё не опубликован"),
                         );
                         return;
-                    }
-                    let Ok(rel) = resp.json::<serde_json::Value>().await else {
-                        emit_update("error", None, None, None, None, Some("Некорректный ответ GitHub API"));
-                        return;
                     };
-                    let tag = rel
-                        .get("tag_name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim();
-                    let notes = rel.get("body").and_then(|v| v.as_str()).unwrap_or("");
+
                     let cur_ver = parse_semver(APP_VERSION);
-                    let lat_ver = parse_semver(tag);
+                    let lat_ver = parse_semver(&tag);
                     let is_newer = matches!((cur_ver, lat_ver), (Some(c), Some(l)) if l > c);
                     if !is_newer {
-                        emit_update("up_to_date", Some(tag), None, None, None, None);
+                        emit_update("up_to_date", Some(&tag), None, None, None, None);
                         return;
                     }
+
                     let mut chosen: Option<(String, String)> = None;
-                    if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
-                        for a in assets {
-                            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-                            let dl = a
-                                .get("browser_download_url")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("");
-                            if name.to_ascii_lowercase().ends_with(".exe") && !dl.is_empty() {
-                                if name.to_ascii_lowercase().contains("setup") {
-                                    chosen = Some((name.to_string(), dl.to_string()));
-                                    break;
+                    let expanded_url = format!("{GITHUB_WEB_BASE}/releases/expanded_assets/{tag}");
+                    if let Ok(resp) = http.get(&expanded_url).send().await {
+                        if resp.status().is_success() {
+                            if let Ok(html) = resp.text().await {
+                                chosen = extract_exe_asset_from_expanded_html(&html);
+                            }
+                        }
+                    }
+
+                    if chosen.is_none() {
+                        let direct_setup =
+                            format!("{GITHUB_WEB_BASE}/releases/download/{tag}/YamRust-Setup.exe");
+                        if let Ok(resp) = no_redir.head(&direct_setup).send().await {
+                            if resp.status().is_success() || resp.status().is_redirection() {
+                                chosen = Some(("YamRust-Setup.exe".to_string(), direct_setup));
+                            }
+                        }
+                    }
+
+                    if chosen.is_none() {
+                        if api_fallback_rel.is_none() {
+                            if let Ok(resp) = http
+                                .get(GITHUB_RELEASES_URL)
+                                .header("Accept", "application/vnd.github+json")
+                                .send()
+                                .await
+                            {
+                                if resp.status().is_success() {
+                                    api_fallback_rel = resp.json::<serde_json::Value>().await.ok();
                                 }
-                                if chosen.is_none() {
-                                    chosen = Some((name.to_string(), dl.to_string()));
+                            }
+                        }
+                        if let Some(rel) = api_fallback_rel.as_ref() {
+                            if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+                                for a in assets {
+                                    let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                    let dl = a
+                                        .get("browser_download_url")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if name.to_ascii_lowercase().ends_with(".exe") && !dl.is_empty() {
+                                        if name.to_ascii_lowercase().contains("setup") {
+                                            chosen = Some((name.to_string(), dl.to_string()));
+                                            break;
+                                        }
+                                        if chosen.is_none() {
+                                            chosen = Some((name.to_string(), dl.to_string()));
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
+
                     if let Some((aname, aurl)) = chosen {
                         emit_update(
                             "available",
-                            Some(tag),
+                            Some(&tag),
                             Some(&aurl),
                             Some(&aname),
-                            Some(notes),
+                            None,
                             None,
                         );
                     } else {
                         emit_update(
                             "error",
-                            Some(tag),
+                            Some(&tag),
                             None,
                             None,
                             None,
@@ -1864,6 +1975,45 @@ fn is_allowed_github_download(url: &str) -> bool {
     url.starts_with("https://github.com/anderryy/yamrust/")
         || url.starts_with("https://objects.githubusercontent.com/")
         || url.starts_with("https://release-assets.githubusercontent.com/")
+}
+
+fn extract_release_tag_from_url(url: &str) -> Option<String> {
+    let (_, tail) = url.split_once("/releases/tag/")?;
+    let tag = tail.split(['?', '#', '/']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn extract_exe_asset_from_expanded_html(html: &str) -> Option<(String, String)> {
+    let mut fallback: Option<(String, String)> = None;
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"/anderryy/yamrust/releases/download/") {
+        let after_key = &rest[pos + 6..];
+        let Some(end) = after_key.find('"') else {
+            break;
+        };
+        let rel_href = &after_key[..end];
+        let clean_href = rel_href.split(['?', '#']).next().unwrap_or("");
+        if clean_href.to_ascii_lowercase().ends_with(".exe") {
+            let file_name = clean_href
+                .rsplit('/')
+                .next()
+                .unwrap_or("YamRust-Setup.exe")
+                .to_string();
+            let full_url = format!("https://github.com{clean_href}");
+            if file_name.to_ascii_lowercase().contains("setup") {
+                return Some((file_name, full_url));
+            }
+            if fallback.is_none() {
+                fallback = Some((file_name, full_url));
+            }
+        }
+        rest = &after_key[end..];
+    }
+    fallback
 }
 
 fn mime_for_asset(rel: &str) -> &'static str {
@@ -2472,5 +2622,26 @@ mod tests {
         assert_eq!(parse_semver("v1.2.4"), Some((1, 2, 4)));
         assert!(parse_semver("v0.3.1") > parse_semver("0.3.0"));
         assert!(parse_semver("v0.3.0") == parse_semver("0.3.0"));
+    }
+
+    #[test]
+    fn test_extract_release_tag_and_asset() {
+        assert_eq!(
+            extract_release_tag_from_url("https://github.com/anderryy/yamrust/releases/tag/v0.3.1"),
+            Some("v0.3.1".to_string())
+        );
+        assert_eq!(
+            extract_release_tag_from_url("/anderryy/yamrust/releases/tag/v1.0.0?foo=bar"),
+            Some("v1.0.0".to_string())
+        );
+        let sample = r#"<a href="/anderryy/yamrust/releases/download/v0.3.1/YamRust-Setup.exe" rel="nofollow">YamRust-Setup.exe</a>"#;
+        assert_eq!(
+            extract_exe_asset_from_expanded_html(sample),
+            Some((
+                "YamRust-Setup.exe".to_string(),
+                "https://github.com/anderryy/yamrust/releases/download/v0.3.1/YamRust-Setup.exe"
+                    .to_string()
+            ))
+        );
     }
 }

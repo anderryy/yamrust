@@ -299,16 +299,13 @@
 
 .auth-topbar {
   position: fixed;
-  top: var(--space-md);
-  left: var(--space-lg);
-  right: var(--space-lg);
+  top: 0;
+  left: 0;
+  right: 0;
+  padding: var(--space-md) var(--space-lg) var(--space-sm);
   display: flex;
   justify-content: flex-end;
   z-index: var(--z-sticky-nav);
-  pointer-events: none;
-}
-
-.auth-topbar > * {
   pointer-events: auto;
 }
 
@@ -419,18 +416,15 @@
 /* Floating Top Islands */
 .floating-top {
   position: fixed;
-  top: var(--space-md);
-  left: var(--space-lg);
-  right: var(--space-lg);
+  top: 0;
+  left: 0;
+  right: 12px;
+  padding: var(--space-md) var(--space-sm) var(--space-sm) var(--space-lg);
   z-index: var(--z-sticky-nav);
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
   align-items: center;
   gap: var(--space-md);
-  pointer-events: none;
-}
-
-.floating-top > * {
   pointer-events: auto;
 }
 
@@ -2407,8 +2401,9 @@
 
 @media (max-width: 60rem) {
   .floating-top {
-    left: var(--space-md);
-    right: var(--space-md);
+    left: 0;
+    right: 12px;
+    padding: var(--space-md) var(--space-2xs) var(--space-sm) var(--space-md);
     grid-template-columns: auto minmax(0, 1fr);
   }
 

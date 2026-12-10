@@ -961,9 +961,11 @@ fn setup_html() -> String {
 <script>
 (function() {
   function send(p) { window.ipc && window.ipc.postMessage(JSON.stringify(p)); }
-  var dragBar = document.getElementById("drag-bar");
-  dragBar.addEventListener("mousedown", function(e) {
-    if (e.button === 0 && !e.target.closest("button")) send({ cmd: "drag" });
+  var dragShell = document.querySelector(".setup-shell");
+  dragShell.addEventListener("mousedown", function(e) {
+    if (e.button === 0 && !e.target.closest("button, a, input, label, .path-capsule, .toggle-row")) {
+      send({ cmd: "drag" });
+    }
   });
   document.getElementById("btn-min").onclick = function() { send({ cmd: "minimize" }); };
   document.getElementById("btn-close").onclick = function() { send({ cmd: "close" }); };

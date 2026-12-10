@@ -2624,16 +2624,36 @@
     els.btnBrandHome.addEventListener("click", () => switchTab("wave"));
   }
 
+  const DRAG_IGNORE_SELECTOR =
+    "button, a, input, select, textarea, [role='button'], .user-popover, .track-ctx-menu, .focus-drawer, .wave-track-capsule, .wave-vol-popover, .wave-tune-popover, .wave-art, .wave-dock, .auth-dock, .token-drawer, .nav-island";
+
   els.winDragZones.forEach((zone) => {
+    const isTopbar =
+      zone.classList.contains("floating-top") || zone.classList.contains("auth-topbar");
+
     zone.addEventListener("mousedown", (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest("button, a, input, [role='button'], .user-popover")) return;
+      if (e.target.closest(DRAG_IGNORE_SELECTOR)) return;
       sendIpc({ cmd: "win_drag" });
     });
-    zone.addEventListener("dblclick", (e) => {
-      if (e.target.closest("button, a, input, [role='button'], .user-popover")) return;
-      sendIpc({ cmd: "win_toggle_maximize" });
-    });
+
+    if (isTopbar) {
+      zone.addEventListener("dblclick", (e) => {
+        if (e.target.closest(DRAG_IGNORE_SELECTOR)) return;
+        sendIpc({ cmd: "win_toggle_maximize" });
+      });
+
+      zone.addEventListener(
+        "wheel",
+        (e) => {
+          if (state.activeTab === "wave" || e.target.closest(".user-popover")) return;
+          if (els.mainScroll) {
+            els.mainScroll.scrollBy({ top: e.deltaY, left: e.deltaX, behavior: "auto" });
+          }
+        },
+        { passive: true }
+      );
+    }
   });
 
   [els.btnWinMin, els.authWinMin].filter(Boolean).forEach((b) =>
