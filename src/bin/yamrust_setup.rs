@@ -281,6 +281,7 @@ fn perform_uninstall(install_dir: &Path, wipe_user_data: bool) {
 enum SetupIpc {
     Init,
     Drag,
+    Minimize,
     Close,
     BrowseDir { current: String },
     Install { path: String, desktop: bool, launch: bool },
@@ -306,6 +307,7 @@ enum SetupOut<'a> {
 enum SetupEvent {
     PushUi(String),
     Drag,
+    Minimize,
     Close,
 }
 
@@ -323,7 +325,7 @@ fn apply_round_corners(window: &Window) {
     let hwnd = window.hwnd();
     let dark: u32 = 1;
     let round_corners: u32 = 2;
-    let border_color: u32 = 0x001c_1c1c;
+    let border_color: u32 = 0x0024_2424;
     unsafe {
         let _ = DwmSetWindowAttribute(hwnd, 20, &dark, 4);
         let _ = DwmSetWindowAttribute(hwnd, 33, &round_corners, 4);
@@ -335,267 +337,751 @@ fn apply_round_corners(window: &Window) {
 fn apply_round_corners(_window: &Window) {}
 
 fn setup_html() -> String {
-    format!(
-        r#"<!doctype html>
+    let tpl = r#"<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8">
-<title>YamRust Setup</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Установка YamRust</title>
+<meta name="description" content="Установщик минималистичного чёрно-белого клиента Яндекс Музыки YamRust.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-  :root {{
+/* Hallmark · shape: app screen · genre: atmospheric · theme: custom · idea: "Monochrome YamRust setup window matching floating iOS glass pills and clean hierarchy" · vibe: "monochrome glass pill setup pure black white"
+ * nav: floating-topbar · signature: floating glass path capsule and monochrome toggles anchored over an atmospheric bloom · states: install, uninstall, busy, done, error
+ * axes: dark/grotesk-sans/neutral · posture: restrained · contrast: pass · v2.0.0 */
+/* Hallmark · pre-emit critique: P5 H5 E5 S5 R5 V5 · weakest: none, distilled installer into YamRust's own monochrome glass language */
+/* Hallmark · waive 22 · zero-chroma monochrome paper and ink tokens in :root · strict black-and-white palette matches YamRust client tokens.css */
+/* Hallmark · dismissed 29 · translucent backdrop blur on floating glass bars · approved YamRust floating island UI style */
+
+  :root {
     color-scheme: dark;
-    --bg: #111111;
-    --panel: #1b1b1b;
-    --panel-2: #242424;
-    --ink: #f4f4f4;
-    --muted: #8c8c8c;
-    --rule: rgba(255,255,255,0.1);
-  }}
-  * {{ box-sizing: border-box; }}
-  html, body {{
+    --color-paper: oklch(11% 0 0);
+    --color-paper-2: oklch(16% 0 0);
+    --color-paper-4: oklch(26% 0 0);
+    --color-ink: oklch(96% 0 0);
+    --color-ink-2: oklch(72% 0 0);
+    --color-muted: oklch(52% 0 0);
+    --color-rule: oklch(100% 0 0 / 0.1);
+    --color-rule-2: oklch(100% 0 0 / 0.24);
+    --color-accent: oklch(96% 0 0);
+    --color-accent-deep: oklch(99% 0 0);
+    --color-accent-ink: oklch(11% 0 0);
+    --color-focus: oklch(96% 0 0);
+    --color-error: oklch(72% 0.16 25);
+    --color-glass: oklch(17% 0 0 / 0.78);
+    --color-glass-hover: oklch(25% 0 0 / 0.88);
+    --color-glass-top: inset 0 1px 0 oklch(100% 0 0 / 0.12);
+    --color-row-hover: oklch(100% 0 0 / 0.055);
+    --color-row-active: oklch(100% 0 0 / 0.1);
+    --color-track-rail: oklch(100% 0 0 / 0.16);
+    --color-bloom: oklch(100% 0 0 / 0.045);
+    --color-accent-glow: oklch(100% 0 0 / 0.18);
+    --font-display: "Golos Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --font-body: "Golos Text", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
+    --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+    --dur-micro: 150ms;
+    --dur-short: 240ms;
+    --dur-long: 420ms;
+    --radius-island: 24px;
+    --radius-pill: 999px;
+    --radius-thumb: 9px;
+    --shadow-float: 0 20px 50px oklch(0% 0 0 / 0.72), 0 4px 14px oklch(0% 0 0 / 0.45);
+    --shadow-accent: 0 8px 24px var(--color-accent-glow);
+  }
+
+  [hidden] { display: none !important; }
+  *, *::before, *::after { box-sizing: border-box; }
+  ::selection { background: var(--color-accent); color: var(--color-accent-ink); }
+
+  html {
+    scrollbar-color: var(--color-rule-2) transparent;
+    caret-color: var(--color-ink);
+  }
+
+  html, body {
     margin: 0;
     height: 100%;
-    background: var(--bg);
-    color: var(--ink);
-    font-family: "Segoe UI", system-ui, sans-serif;
-    overflow: hidden;
+    overflow-x: clip;
+    overflow-y: hidden;
+    background: radial-gradient(64% 50% at 50% 24%, var(--color-bloom), transparent 72%), var(--color-paper);
+    color: var(--color-ink);
+    font-family: var(--font-body);
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
     user-select: none;
-  }}
-  .wrap {{
+  }
+
+  @keyframes fade-up {
+    from { opacity: 0; transform: translateY(8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  @keyframes progress-sweep {
+    0% { transform: translateX(-110%) scaleX(0.35); }
+    50% { transform: translateX(40%) scaleX(0.55); }
+    100% { transform: translateX(130%) scaleX(0.35); }
+  }
+
+  .setup-shell {
     height: 100%;
+    max-width: 560px;
+    margin: 0 auto;
+    padding: 20px 24px 24px;
     display: flex;
     flex-direction: column;
-    padding: 18px 22px 22px;
+    justify-content: space-between;
     gap: 16px;
-  }}
-  .topbar {{
+  }
+
+  .glass-pill {
+    background: var(--color-glass);
+    color: var(--color-ink);
+    backdrop-filter: blur(18px) saturate(1.2);
+    -webkit-backdrop-filter: blur(18px) saturate(1.2);
+    box-shadow: 0 0 0 1px var(--color-rule), var(--color-glass-top), var(--shadow-float);
+  }
+
+  /* Floating Top Bar */
+  .topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-  }}
-  .brand {{
-    display: flex;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .brand-pill {
+    display: inline-flex;
     align-items: center;
-    gap: 10px;
-    font-weight: 700;
-    font-size: 15px;
-  }}
-  .logo-box {{
-    width: 28px;
-    height: 28px;
-    border-radius: 8px;
-    background: #000;
-    border: 1px solid var(--rule);
-    display: grid;
-    place-items: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 12px 0 8px;
+    border-radius: var(--radius-pill);
+    font-family: var(--font-display);
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--color-ink);
+  }
+
+  .brand-logo {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-thumb);
+    background: var(--color-paper);
+    color: var(--color-ink);
+    border: 1px solid var(--color-rule-2);
     padding: 4px;
-  }}
-  .logo-box svg {{ width: 100%; height: 100%; display: block; }}
-  .close-btn {{
-    width: 30px;
-    height: 30px;
-    border-radius: 999px;
-    border: 0;
-    background: var(--panel);
-    color: var(--ink);
-    cursor: pointer;
-    display: grid;
+    display: inline-grid;
     place-items: center;
-    font-size: 15px;
-  }}
-  .close-btn:hover {{ background: var(--panel-2); }}
-  h1 {{ margin: 0; font-size: 22px; letter-spacing: -0.02em; }}
-  .sub {{ margin: 4px 0 0; color: var(--muted); font-size: 13px; }}
-  .card {{
-    background: var(--panel);
-    border: 1px solid var(--rule);
-    border-radius: 14px;
-    padding: 14px;
+    flex-shrink: 0;
+  }
+
+  .brand-logo svg { width: 100%; height: 100%; display: block; }
+
+  .version-tag {
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: var(--color-row-active);
+    color: var(--color-ink-2);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .win-controls {
+    height: 40px;
+    padding: 0 4px;
+    border-radius: var(--radius-pill);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .win-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--color-ink-2);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition:
+      background-color var(--dur-micro) var(--ease-out),
+      color var(--dur-micro) var(--ease-out),
+      transform var(--dur-micro) var(--ease-out);
+  }
+
+  .win-btn:hover { background: var(--color-row-active); color: var(--color-ink); }
+  .win-btn:active { transform: scale(0.92); }
+  .win-btn--close:hover { background: var(--color-paper-4); color: var(--color-ink); }
+
+  /* Center Content */
+  .setup-main {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    animation: fade-up var(--dur-long) var(--ease-out) both;
+  }
+
+  .hero-head {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .hero-head h1 {
+    margin: 0;
+    min-width: 0;
+    overflow-wrap: break-word;
+    text-wrap: balance;
+    font-family: var(--font-display);
+    font-size: 26px;
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.03em;
+    color: var(--color-ink);
+  }
+
+  .hero-sub {
+    margin: 0;
+    font-size: 13.5px;
+    color: var(--color-ink-2);
+  }
+
+  .section-group {
     display: flex;
     flex-direction: column;
     gap: 12px;
-  }}
-  .field-label {{ font-size: 12px; color: var(--muted); margin-bottom: 4px; display: block; }}
-  .path-row {{
+  }
+
+  .field-wrap {
     display: flex;
+    flex-direction: column;
     gap: 8px;
-  }}
-  input[type="text"] {{
-    flex: 1;
-    height: 36px;
-    padding: 0 12px;
-    border-radius: 10px;
-    border: 1px solid var(--rule);
-    background: var(--bg);
-    color: var(--ink);
-    font-size: 13px;
-    outline: 0;
-  }}
-  input[type="text"]:focus {{ border-color: var(--ink); }}
-  .btn {{
-    height: 38px;
-    padding: 0 16px;
-    border-radius: 999px;
-    border: 0;
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }}
-  .btn--ghost {{
-    background: var(--panel-2);
-    color: var(--ink);
-    border: 1px solid var(--rule);
-  }}
-  .btn--ghost:hover {{ background: #2d2d2d; }}
-  .btn--primary {{
-    background: var(--ink);
-    color: #111111;
-  }}
-  .btn--primary:hover {{ opacity: 0.9; }}
-  .btn:disabled {{ opacity: 0.45; cursor: default; }}
-  .check-row {{
-    display: flex;
+  }
+
+  .field-label {
+    font-size: 12.5px;
+    font-weight: 500;
+    color: var(--color-ink-2);
+    padding-left: 4px;
+  }
+
+  .path-capsule {
+    padding: 4px 4px 4px 12px;
+    border-radius: var(--radius-island);
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
     gap: 8px;
+    transition: box-shadow var(--dur-short) var(--ease-out);
+  }
+
+  .path-capsule:focus-within {
+    box-shadow: 0 0 0 1px var(--color-rule-2), var(--color-glass-top), var(--shadow-float);
+  }
+
+  .path-icon {
+    color: var(--color-muted);
+    display: inline-flex;
+    flex-shrink: 0;
+  }
+
+  .path-input {
+    min-width: 0;
+    height: 36px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--color-ink);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    outline: 0;
+    user-select: text;
+  }
+
+  .path-input:disabled { color: var(--color-muted); cursor: not-allowed; }
+
+  .notice-pill {
+    padding: 16px;
+    border-radius: var(--radius-island);
     font-size: 13px;
+    color: var(--color-ink-2);
+    line-height: 1.5;
+  }
+
+  /* Monochrome iOS Switch Rows */
+  .toggles {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .toggle-row {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 12px;
+    border-radius: 14px;
     cursor: pointer;
-  }}
-  .status {{
+    transition: background-color var(--dur-micro) var(--ease-out);
+  }
+
+  .toggle-row:hover { background: var(--color-row-hover); }
+
+  .toggle-label {
+    font-size: 13.5px;
+    color: var(--color-ink);
+    line-height: 1.3;
+  }
+
+  .toggle-input {
+    position: absolute;
+    opacity: 0;
+    width: 1px;
+    height: 1px;
+    margin: 0;
+  }
+
+  .toggle-track {
+    position: relative;
+    width: 40px;
+    height: 22px;
+    border-radius: var(--radius-pill);
+    background: var(--color-track-rail);
+    box-shadow: inset 0 0 0 1px var(--color-rule);
+    flex-shrink: 0;
+    transition:
+      background-color var(--dur-short) var(--ease-out),
+      box-shadow var(--dur-short) var(--ease-out);
+  }
+
+  .toggle-thumb {
+    position: absolute;
+    top: 3px;
+    left: 3px;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--color-ink-2);
+    transform: translateX(0);
+    transition:
+      transform var(--dur-short) var(--ease-out),
+      background-color var(--dur-short) var(--ease-out);
+  }
+
+  .toggle-input:checked + .toggle-track {
+    background: var(--color-accent);
+    box-shadow: 0 2px 10px var(--color-accent-glow);
+  }
+
+  .toggle-input:checked + .toggle-track .toggle-thumb {
+    background: var(--color-accent-ink);
+    transform: translateX(18px);
+  }
+
+  .toggle-input:disabled + .toggle-track {
+    background: var(--color-paper-2);
+    box-shadow: inset 0 0 0 1px var(--color-rule);
+    cursor: not-allowed;
+  }
+
+  .toggle-input:disabled + .toggle-track .toggle-thumb {
+    background: var(--color-muted);
+  }
+
+  /* Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 40px;
+    padding: 0 20px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    font-family: var(--font-display);
     font-size: 13px;
-    color: var(--muted);
-    min-height: 18px;
-  }}
-  .status.is-err {{ color: #e27474; }}
-  .footer {{
-    margin-top: auto;
+    font-weight: 500;
+    line-height: 1;
+    white-space: nowrap;
+    cursor: pointer;
+    background: transparent;
+    color: var(--color-ink);
+    transition:
+      background-color var(--dur-short) var(--ease-out),
+      color var(--dur-short) var(--ease-out),
+      box-shadow var(--dur-short) var(--ease-out),
+      transform var(--dur-micro) var(--ease-out);
+  }
+
+  .btn--sm {
+    height: 34px;
+    padding: 0 16px;
+    font-size: 12.5px;
+  }
+
+  .btn--glass {
+    background: transparent;
+    color: var(--color-ink);
+    box-shadow: inset 0 0 0 1px var(--color-rule-2);
+  }
+
+  .btn--glass:hover:not(:disabled) {
+    background: var(--color-row-active);
+    box-shadow: inset 0 0 0 1px var(--color-ink-2);
+  }
+
+  .btn--ghost {
+    color: var(--color-ink-2);
+    padding: 0 16px;
+  }
+
+  .btn--ghost:hover:not(:disabled) {
+    background: var(--color-row-hover);
+    color: var(--color-ink);
+  }
+
+  .btn--primary {
+    background: var(--color-accent);
+    color: var(--color-accent-ink);
+    font-weight: 600;
+    box-shadow: var(--shadow-accent);
+  }
+
+  .btn--primary:hover:not(:disabled) {
+    background: var(--color-accent-deep);
+    transform: translateY(-1px) scale(1.02);
+  }
+
+  .btn:active:not(:disabled) { transform: scale(0.96); }
+
+  .btn:disabled {
+    background: var(--color-paper-2);
+    color: var(--color-ink-2);
+    box-shadow: inset 0 0 0 1px var(--color-rule);
+    cursor: not-allowed;
+  }
+
+  .btn__arrow {
+    display: inline-flex;
+    transition: transform var(--dur-short) var(--ease-out);
+  }
+
+  .btn__arrow[hidden] { display: none; }
+
+  .btn--primary:hover:not(:disabled) .btn__arrow { transform: translateX(3px); }
+
+  /* Focus Visible (instant) */
+  .win-btn:focus-visible,
+  .btn:focus-visible,
+  .path-input:focus-visible {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 2px;
+    transition-duration: 0ms;
+  }
+
+  .toggle-input:focus-visible + .toggle-track {
+    outline: 2px solid var(--color-focus);
+    outline-offset: 3px;
+    transition-duration: 0ms;
+  }
+
+  /* Bottom Status + Floating Action Dock */
+  .bottom-bar {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+
+  .progress-wrap {
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-end;
+    gap: 8px;
+    min-height: 32px;
+    padding: 0 4px;
+  }
+
+  .status-line {
+    font-size: 12.5px;
+    color: var(--color-ink-2);
+    min-height: 20px;
+  }
+
+  .status-line.is-err { color: var(--color-error); }
+  .status-line.is-ok { color: var(--color-ink); font-weight: 500; }
+
+  .progress-track {
+    position: relative;
+    height: 2px;
+    border-radius: var(--radius-pill);
+    background: var(--color-track-rail);
+    overflow: hidden;
+    opacity: 0;
+    transition: opacity var(--dur-short) var(--ease-out);
+  }
+
+  .progress-track.is-active { opacity: 1; }
+
+  .progress-fill {
+    position: absolute;
+    inset: 0;
+    border-radius: var(--radius-pill);
+    background: var(--color-ink);
+    transform-origin: left center;
+    animation: progress-sweep 1.25s var(--ease-out) infinite;
+  }
+
+  .dock-row {
     display: flex;
     justify-content: flex-end;
-    gap: 10px;
-  }}
+  }
+
+  .action-dock {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: var(--radius-pill);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .setup-main, .progress-fill { animation: none !important; }
+    * { transition: none !important; }
+  }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="topbar" id="drag-bar">
-    <div class="brand">
-      <div class="logo-box">{LOGO_SVG}</div>
-      <span>YamRust · v{APP_VERSION}</span>
+<div class="setup-shell">
+  <header class="topbar" id="drag-bar">
+    <div class="brand-pill glass-pill">
+      <span class="brand-logo" aria-hidden="true">__LOGO_SVG__</span>
+      <span>YamRust</span>
+      <span class="version-tag">v__APP_VERSION__</span>
     </div>
-    <button class="close-btn" id="btn-close" aria-label="Закрыть">✕</button>
-  </div>
+    <div class="win-controls glass-pill" role="group" aria-label="Управление окном">
+      <button class="win-btn" id="btn-min" type="button" aria-label="Свернуть">
+        <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
+          <line x1="3" y1="8.5" x2="13" y2="8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+      <button class="win-btn win-btn--close" id="btn-close" type="button" aria-label="Закрыть">
+        <svg width="12" height="12" viewBox="0 0 16 16" aria-hidden="true">
+          <line x1="3.5" y1="3.5" x2="12.5" y2="12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          <line x1="12.5" y1="3.5" x2="3.5" y2="12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </header>
 
-  <div>
-    <h1 id="title">Установка YamRust</h1>
-    <p class="sub" id="subtitle">Будут созданы папки программы, ярлыки и чистые директории данных.</p>
-  </div>
+  <main class="setup-main">
+    <div class="hero-head">
+      <h1 id="title">Установка YamRust</h1>
+      <p class="hero-sub" id="subtitle">Распакуем клиент, настроим папки данных и ярлыки.</p>
+    </div>
 
-  <div class="card" id="install-card">
-    <div>
-      <label class="field-label" for="path-input">Папка установки</label>
-      <div class="path-row">
-        <input id="path-input" type="text" autocomplete="off">
-        <button class="btn btn--ghost" id="btn-browse" type="button">Обзор</button>
+    <div class="section-group" id="install-section">
+      <div class="field-wrap">
+        <label class="field-label" for="path-input">Папка установки</label>
+        <div class="path-capsule glass-pill">
+          <span class="path-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>
+            </svg>
+          </span>
+          <input id="path-input" class="path-input" type="text" autocomplete="off" spellcheck="false" value="C:\Users\User\AppData\Local\Programs\YamRust">
+          <button class="btn btn--glass btn--sm" id="btn-browse" type="button">Обзор</button>
+        </div>
+      </div>
+
+      <div class="toggles">
+        <label class="toggle-row" for="chk-desktop">
+          <span class="toggle-label">Ярлык на рабочем столе</span>
+          <input id="chk-desktop" class="toggle-input" type="checkbox" checked>
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+        </label>
+        <label class="toggle-row" for="chk-launch">
+          <span class="toggle-label">Запустить YamRust после установки</span>
+          <input id="chk-launch" class="toggle-input" type="checkbox" checked>
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+        </label>
       </div>
     </div>
-    <label class="check-row"><input id="chk-desktop" type="checkbox" checked> Создать ярлык на рабочем столе</label>
-    <label class="check-row"><input id="chk-launch" type="checkbox" checked> Запустить YamRust после установки</label>
-  </div>
 
-  <div class="card" id="uninstall-card" hidden>
-    <p style="margin:0;font-size:13px;line-height:1.45;">Программа, ярлыки и запись в списке приложений Windows будут удалены.</p>
-    <label class="check-row"><input id="chk-wipe-data" type="checkbox"> Удалить сохранённую сессию и кеш</label>
-  </div>
+    <div class="section-group" id="uninstall-section" hidden>
+      <div class="notice-pill glass-pill">
+        Клиент YamRust, ярлыки и запись в списке программ Windows будут удалены.
+      </div>
+      <div class="toggles">
+        <label class="toggle-row" for="chk-wipe-data">
+          <span class="toggle-label">Удалить сохранённую сессию и кеш</span>
+          <input id="chk-wipe-data" class="toggle-input" type="checkbox">
+          <span class="toggle-track" aria-hidden="true"><span class="toggle-thumb"></span></span>
+        </label>
+      </div>
+    </div>
+  </main>
 
-  <div class="status" id="status"></div>
-
-  <div class="footer">
-    <button class="btn btn--ghost" id="btn-cancel" type="button">Отмена</button>
-    <button class="btn btn--primary" id="btn-action" type="button">Установить</button>
-  </div>
+  <footer class="bottom-bar">
+    <div class="progress-wrap">
+      <div class="status-line" id="status"></div>
+      <div class="progress-track" id="progress-track" aria-hidden="true">
+        <div class="progress-fill"></div>
+      </div>
+    </div>
+    <div class="dock-row">
+      <div class="action-dock glass-pill">
+        <button class="btn btn--ghost" id="btn-cancel" type="button">Отмена</button>
+        <button class="btn btn--primary" id="btn-action" type="button">
+          <span id="btn-action-text">Установить</span>
+          <span class="btn__arrow" id="btn-action-arrow" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="3" y1="8" x2="12.5" y2="8"/>
+              <polyline points="8.5 4 12.5 8 8.5 12"/>
+            </svg>
+          </span>
+        </button>
+      </div>
+    </div>
+  </footer>
 </div>
 <script>
-(function() {{
-  function send(p) {{ window.ipc && window.ipc.postMessage(JSON.stringify(p)); }}
-  const dragBar = document.getElementById("drag-bar");
-  dragBar.addEventListener("mousedown", (e) => {{
-    if (e.button === 0 && !e.target.closest("button")) send({{ cmd: "drag" }});
-  }});
-  document.getElementById("btn-close").onclick = () => send({{ cmd: "close" }});
-  document.getElementById("btn-cancel").onclick = () => send({{ cmd: "close" }});
+(function() {
+  function send(p) { window.ipc && window.ipc.postMessage(JSON.stringify(p)); }
+  var dragBar = document.getElementById("drag-bar");
+  dragBar.addEventListener("mousedown", function(e) {
+    if (e.button === 0 && !e.target.closest("button")) send({ cmd: "drag" });
+  });
+  document.getElementById("btn-min").onclick = function() { send({ cmd: "minimize" }); };
+  document.getElementById("btn-close").onclick = function() { send({ cmd: "close" }); };
+  document.getElementById("btn-cancel").onclick = function() { send({ cmd: "close" }); };
 
-  const pathInp = document.getElementById("path-input");
-  const statusEl = document.getElementById("status");
-  const btnAction = document.getElementById("btn-action");
-  let mode = "install";
-  let doneExe = null;
+  var pathInp = document.getElementById("path-input");
+  var browseBtn = document.getElementById("btn-browse");
+  var chkDesktop = document.getElementById("chk-desktop");
+  var chkLaunch = document.getElementById("chk-launch");
+  var chkWipe = document.getElementById("chk-wipe-data");
+  var installSec = document.getElementById("install-section");
+  var uninstallSec = document.getElementById("uninstall-section");
+  var statusEl = document.getElementById("status");
+  var progressEl = document.getElementById("progress-track");
+  var btnAction = document.getElementById("btn-action");
+  var btnActionText = document.getElementById("btn-action-text");
+  var btnActionArrow = document.getElementById("btn-action-arrow");
+  var btnCancel = document.getElementById("btn-cancel");
+  var mode = "install";
+  var doneExe = null;
+  var finishedUninstall = false;
 
-  document.getElementById("btn-browse").onclick = () => {{
-    send({{ cmd: "browse_dir", current: pathInp.value }});
-  }};
+  function setBusy(busy) {
+    btnAction.disabled = busy;
+    btnCancel.disabled = busy;
+    browseBtn.disabled = busy;
+    pathInp.disabled = busy;
+    chkDesktop.disabled = busy;
+    chkLaunch.disabled = busy;
+    chkWipe.disabled = busy;
+    btnActionArrow.hidden = busy || finishedUninstall;
+    if (busy) {
+      btnActionText.textContent = mode === "uninstall" ? "Удаление…" : "Установка…";
+    }
+    progressEl.classList.toggle("is-active", busy);
+  }
 
-  btnAction.onclick = () => {{
-    if (doneExe) {{
-      send({{ cmd: "launch_installed", path: doneExe }});
+  browseBtn.onclick = function() {
+    send({ cmd: "browse_dir", current: pathInp.value });
+  };
+
+  btnAction.onclick = function() {
+    if (finishedUninstall) {
+      send({ cmd: "close" });
       return;
-    }}
-    btnAction.disabled = true;
-    statusEl.className = "status";
-    if (mode === "uninstall") {{
+    }
+    if (doneExe) {
+      send({ cmd: "launch_installed", path: doneExe });
+      return;
+    }
+    setBusy(true);
+    statusEl.className = "status-line";
+    if (mode === "uninstall") {
       statusEl.textContent = "Удаление файлов и ярлыков…";
-      send({{ cmd: "uninstall", remove_data: document.getElementById("chk-wipe-data").checked }});
-    }} else {{
+      send({ cmd: "uninstall", remove_data: chkWipe.checked });
+    } else {
       statusEl.textContent = "Распаковка файлов и настройка ярлыков…";
-      send({{
+      send({
         cmd: "install",
         path: pathInp.value,
-        desktop: document.getElementById("chk-desktop").checked,
-        launch: document.getElementById("chk-launch").checked
-      }});
-    }}
-  }};
+        desktop: chkDesktop.checked,
+        launch: chkLaunch.checked
+      });
+    }
+  };
 
-  window.__setupEvent = function(ev) {{
+  window.__setupEvent = function(ev) {
     if (!ev) return;
-    if (ev.type === "ready") {{
+    if (ev.type === "ready") {
       mode = ev.mode;
-      pathInp.value = ev.default_dir || "";
-      if (mode === "uninstall") {{
+      if (ev.default_dir) {
+        pathInp.value = ev.default_dir;
+        pathInp.title = ev.default_dir;
+      }
+      if (mode === "uninstall") {
+        document.title = "Удаление YamRust";
         document.getElementById("title").textContent = "Удаление YamRust";
-        document.getElementById("subtitle").textContent = "Удаление клиента с компьютера.";
-        document.getElementById("install-card").hidden = true;
-        document.getElementById("uninstall-card").hidden = false;
-        btnAction.textContent = "Удалить";
-      }} else if (!ev.has_payload) {{
-        statusEl.className = "status is-err";
+        document.getElementById("subtitle").textContent = "Удалим приложение с этого компьютера.";
+        installSec.hidden = true;
+        uninstallSec.hidden = false;
+        btnActionText.textContent = "Удалить";
+      } else if (!ev.has_payload) {
+        statusEl.className = "status-line is-err";
         statusEl.textContent = "В бинарник не встроен архив сборки.";
         btnAction.disabled = true;
-      }}
-    }} else if (ev.type === "dir_picked") {{
+      }
+    } else if (ev.type === "dir_picked") {
       pathInp.value = ev.path;
-    }} else if (ev.type === "done") {{
-      statusEl.className = "status";
+      pathInp.title = ev.path;
+    } else if (ev.type === "done") {
+      setBusy(false);
+      statusEl.className = "status-line is-ok";
       statusEl.textContent = ev.message;
-      btnAction.disabled = false;
-      if (ev.installed_exe) {{
+      if (ev.installed_exe) {
         doneExe = ev.installed_exe;
-        btnAction.textContent = "Запустить";
-        document.getElementById("btn-cancel").textContent = "Закрыть";
-      }} else {{
-        btnAction.textContent = "Готово";
-        btnAction.onclick = () => send({{ cmd: "close" }});
-      }}
-    }} else if (ev.type === "error") {{
-      btnAction.disabled = false;
-      statusEl.className = "status is-err";
-      statusEl.textContent = ev.message || "Ошибка";
-    }}
-  }};
-  send({{ cmd: "init" }});
-}})();
+        btnActionText.textContent = "Запустить";
+        btnActionArrow.hidden = false;
+        btnCancel.textContent = "Закрыть";
+      } else {
+        finishedUninstall = true;
+        btnActionText.textContent = "Готово";
+        btnActionArrow.hidden = true;
+        btnCancel.hidden = true;
+      }
+    } else if (ev.type === "error") {
+      setBusy(false);
+      btnActionText.textContent = mode === "uninstall" ? "Удалить" : "Установить";
+      statusEl.className = "status-line is-err";
+      statusEl.textContent = ev.message || "Ошибка установки";
+    }
+  };
+  send({ cmd: "init" });
+})();
 </script>
 </body>
-</html>"#
-    )
+</html>"#;
+    tpl.replace("__LOGO_SVG__", LOGO_SVG)
+        .replace("__APP_VERSION__", APP_VERSION)
 }
 
 fn main() {
@@ -661,7 +1147,7 @@ fn main() {
         .with_decorations(false)
         .with_resizable(false)
         .with_window_icon(make_app_icon())
-        .with_inner_size(LogicalSize::new(480.0, 420.0))
+        .with_inner_size(LogicalSize::new(500.0, 480.0))
         .build(&event_loop)
         .expect("Failed to create setup window");
     apply_round_corners(&window);
@@ -699,6 +1185,9 @@ fn main() {
                 }
                 SetupIpc::Drag => {
                     let _ = ipc_proxy.send_event(SetupEvent::Drag);
+                }
+                SetupIpc::Minimize => {
+                    let _ = ipc_proxy.send_event(SetupEvent::Minimize);
                 }
                 SetupIpc::Close => {
                     let _ = ipc_proxy.send_event(SetupEvent::Close);
@@ -811,6 +1300,9 @@ fn main() {
                 SetupEvent::Drag => {
                     let _ = window.drag_window();
                 }
+                SetupEvent::Minimize => {
+                    window.set_minimized(true);
+                }
                 SetupEvent::Close => {
                     *control_flow = ControlFlow::Exit;
                 }
@@ -818,4 +1310,29 @@ fn main() {
             _ => {}
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_sanitize_rel_path() {
+        assert!(sanitize_rel_path("../evil.exe").is_none());
+        assert!(sanitize_rel_path("/abs/path").is_none());
+        assert_eq!(
+            sanitize_rel_path("ui/index.html"),
+            Some(PathBuf::from("ui").join("index.html"))
+        );
+    }
+
+    #[test]
+    fn test_setup_html_structure() {
+        let html = setup_html();
+        assert!(!html.contains("__LOGO_SVG__"));
+        assert!(!html.contains("__APP_VERSION__"));
+        assert!(html.contains("[hidden] { display: none !important; }"));
+        assert!(html.contains("id=\"install-section\""));
+        assert!(html.contains("id=\"uninstall-section\" hidden"));
+    }
 }
