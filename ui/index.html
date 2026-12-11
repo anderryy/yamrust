@@ -117,7 +117,7 @@
             <div class="user-popover__updates">
               <div class="user-popover__ver-row">
                 <span>Версия</span>
-                <span id="app-version-label" class="num">v0.3.1</span>
+                <span id="app-version-label" class="num">v0.3.2</span>
               </div>
               <button id="btn-check-updates" type="button" class="btn btn--glass btn--sm user-popover__action" role="menuitem">Проверить обновления</button>
               <p id="update-status-text" class="user-popover__upd-status" hidden></p>
@@ -315,13 +315,17 @@
 
           <div class="wave-tune-wrap">
             <div class="wave-tune-actions">
-              <button id="btn-wave-tune" type="button" class="glass-circle" aria-label="Настроить волну" aria-expanded="false">
-                <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                  <path d="M10.2 6.8c.55 3.6 2.8 5.85 6.4 6.4-3.6.55-5.85 2.8-6.4 6.4-.55-3.6-2.8-5.85-6.4-6.4 3.6-.55 5.85-2.8 6.4-6.4z"/>
-                  <path d="M17.4 4c.25 1.7 1.3 2.75 3 3-1.7.25-2.75 1.3-3 3-.25-1.7-1.3-2.75-3-3 1.7-.25 2.75-1.3 3-3z"/>
+              <button id="btn-wave-tune" type="button" class="glass-circle" aria-label="Настроить волну" aria-expanded="false" title="Настроить волну">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <line x1="4" y1="7" x2="20" y2="7"/>
+                  <line x1="4" y1="12" x2="20" y2="12"/>
+                  <line x1="4" y1="17" x2="20" y2="17"/>
+                  <circle cx="9" cy="7" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
+                  <circle cx="15" cy="12" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
+                  <circle cx="11" cy="17" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
                 </svg>
               </button>
-              <button id="btn-wave-lyrics" type="button" class="glass-circle" aria-label="Текст песни и очередь">
+              <button id="btn-wave-lyrics" type="button" class="glass-circle" aria-label="Текст песни и очередь" title="Текст песни">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4 6h10"/>
                   <path d="M4 11h16"/>
@@ -331,31 +335,55 @@
                 </svg>
               </button>
             </div>
-
-            <div id="mood-capsule" class="wave-settings-panel glass-pill" hidden>
-              <div class="wave-settings-group" role="group" aria-label="Настроение">
-                <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all">Любое</button>
-                <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
-                <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
-                <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
-                <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
-              </div>
-              <div class="wave-settings-group" role="group" aria-label="Характер">
-                <button type="button" class="mood-chip is-active" data-wave-axis="diversity" data-wave-val="default">Всё</button>
-                <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="favorite">Любимое</button>
-                <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="discover">Незнакомое</button>
-                <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="popular">Популярное</button>
-              </div>
-              <div class="wave-settings-group" role="group" aria-label="Язык">
-                <button type="button" class="mood-chip is-active" data-wave-axis="language" data-wave-val="any">Любой язык</button>
-                <button type="button" class="mood-chip" data-wave-axis="language" data-wave-val="russian">Русский</button>
-                <button type="button" class="mood-chip" data-wave-axis="language" data-wave-val="not-russian">Иностранный</button>
-              </div>
-            </div>
           </div>
 
           <p id="wave-subline" class="wave-subline" hidden></p>
         </div>
+
+      <!-- Left-side Wave Tune Drawer -->
+      <aside id="mood-capsule" class="tune-drawer glass-pill" aria-label="Настройка Моей волны" hidden>
+        <div class="tune-drawer__head">
+          <h2>Настройка волны</h2>
+          <div class="tune-drawer__actions">
+            <button id="btn-reset-wave-tune" type="button" class="btn btn--glass btn--sm" hidden>Сбросить</button>
+            <button id="btn-close-tune" type="button" class="icon-btn" aria-label="Закрыть настройку волны">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+                <line x1="18" y1="6" x2="6" y2="18"/>
+                <line x1="6" y1="6" x2="18" y2="18"/>
+              </svg>
+            </button>
+          </div>
+        </div>
+        <div class="tune-drawer__sections">
+          <div class="tune-drawer__section">
+            <p class="tune-drawer__label">Настроение</p>
+            <div class="wave-settings-group" role="group" aria-label="Настроение">
+              <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all">Любое</button>
+              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
+              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
+              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
+              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
+            </div>
+          </div>
+          <div class="tune-drawer__section">
+            <p class="tune-drawer__label">Характер</p>
+            <div class="wave-settings-group" role="group" aria-label="Характер">
+              <button type="button" class="mood-chip is-active" data-wave-axis="diversity" data-wave-val="default">Всё</button>
+              <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="favorite">Любимое</button>
+              <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="discover">Незнакомое</button>
+              <button type="button" class="mood-chip" data-wave-axis="diversity" data-wave-val="popular">Популярное</button>
+            </div>
+          </div>
+          <div class="tune-drawer__section">
+            <p class="tune-drawer__label">Язык</p>
+            <div class="wave-settings-group" role="group" aria-label="Язык">
+              <button type="button" class="mood-chip is-active" data-wave-axis="language" data-wave-val="any">Любой язык</button>
+              <button type="button" class="mood-chip" data-wave-axis="language" data-wave-val="russian">Русский</button>
+              <button type="button" class="mood-chip" data-wave-axis="language" data-wave-val="not-russian">Иностранный</button>
+            </div>
+          </div>
+        </div>
+      </aside>
 
       <!-- Popover Queue Drawer -->
       <aside id="wave-queue-drawer" class="queue-drawer glass-pill" aria-label="Очередь Моей волны" hidden>

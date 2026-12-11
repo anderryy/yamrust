@@ -162,7 +162,18 @@ enum IpcCommand {
         source: String,
     },
     PlayQueueIndex { index: usize },
-    LoadLyrics { track_id: String },
+    LoadLyrics {
+        track_id: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        artists: String,
+        #[serde(default)]
+        album: Option<String>,
+        #[serde(default)]
+        duration_secs: f32,
+    },
+    LoadCollection,
     TogglePlay,
     NextTrack,
     PrevTrack,
@@ -680,25 +691,47 @@ impl AppState {
                     self.start_current_track();
                 }
             }
-            IpcCommand::LoadLyrics { track_id } => {
+            IpcCommand::LoadLyrics {
+                track_id,
+                title,
+                artists,
+                album,
+                duration_secs,
+            } => {
                 let Some(client) = self.client.clone() else {
                     return;
                 };
                 let proxy = self.proxy.clone();
                 self.rt.spawn(async move {
-                    let lyrics = match client.track_lyrics(&track_id).await {
-                        Ok(l) => l,
-                        Err(_) => api::TrackLyricsData {
-                            track_id,
-                            synced: false,
-                            lines: Vec::new(),
-                            writers: Vec::new(),
-                            major: None,
-                        },
-                    };
+                    let lyrics = client
+                        .resolve_track_lyrics(
+                            &track_id,
+                            &title,
+                            &artists,
+                            album.as_deref(),
+                            duration_secs,
+                        )
+                        .await;
                     if let Ok(json) = serde_json::to_string(&UiOutEvent::TrackLyrics { lyrics }) {
                         let _ = proxy.send_event(AppEvent::PushUi(json));
                     }
+                });
+            }
+            IpcCommand::LoadCollection => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                let known_uid = self.account.as_ref().map(|a| a.uid);
+                self.rt.spawn(async move {
+                    let uid = match known_uid {
+                        Some(id) => id,
+                        None => match client.account_status().await {
+                            Ok(info) => info.uid,
+                            Err(_) => return,
+                        },
+                    };
+                    spawn_collection_refresh(client, proxy, uid, false);
                 });
             }
             IpcCommand::TogglePlay => {
@@ -1398,57 +1431,9 @@ impl AppState {
                     {
                         let _ = proxy.send_event(AppEvent::PushUi(json));
                     }
-                    // Load likes, playlists, and My Wave concurrently
-                    let c1 = Arc::clone(&client);
-                    let p1 = proxy.clone();
+                    // Load likes, playlists, artists, albums, My Wave, stations, and trends concurrently
                     let uid = info.uid;
-                    tokio::spawn(async move {
-                        match c1.liked_tracks(uid).await {
-                            Ok((tracks, ids)) => {
-                                let views: Vec<TrackView> =
-                                    tracks.iter().map(api::Track::to_view).collect();
-                                let liked_vec: Vec<String> = ids.into_iter().collect();
-                                if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedTracks {
-                                    tracks: views,
-                                    liked_ids: liked_vec,
-                                }) {
-                                    let _ = p1.send_event(AppEvent::PushUi(json));
-                                }
-                            }
-                            Err(e) => {
-                                let msg = format!("Лайки: {e}");
-                                if let Ok(json) =
-                                    serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                                {
-                                    let _ = p1.send_event(AppEvent::PushUi(json));
-                                }
-                            }
-                        }
-                    });
-
-                    let c2 = Arc::clone(&client);
-                    let p2 = proxy.clone();
-                    tokio::spawn(async move {
-                        match c2.playlists(uid).await {
-                            Ok(pls) => {
-                                let summaries: Vec<api::PlaylistSummary> =
-                                    pls.iter().map(api::PlaylistSummary::from).collect();
-                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
-                                    playlists: summaries,
-                                }) {
-                                    let _ = p2.send_event(AppEvent::PushUi(json));
-                                }
-                            }
-                            Err(e) => {
-                                let msg = format!("Плейлисты: {e}");
-                                if let Ok(json) =
-                                    serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                                {
-                                    let _ = p2.send_event(AppEvent::PushUi(json));
-                                }
-                            }
-                        }
-                    });
+                    spawn_collection_refresh(Arc::clone(&client), proxy.clone(), uid, true);
 
                     let c3 = Arc::clone(&client);
                     let p3 = proxy.clone();
@@ -1476,32 +1461,12 @@ impl AppState {
                         }
                     });
 
-                    let c4 = Arc::clone(&client);
-                    let p4 = proxy.clone();
-                    tokio::spawn(async move {
-                        let artists = c4.liked_artists(uid).await;
-                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedArtists {
-                            artists,
-                        }) {
-                            let _ = p4.send_event(AppEvent::PushUi(json));
-                        }
-                    });
-
                     let c5 = Arc::clone(&client);
                     let p5 = proxy.clone();
                     tokio::spawn(async move {
                         let stations = c5.rotor_stations().await;
                         if let Ok(json) = serde_json::to_string(&UiOutEvent::Stations { stations }) {
                             let _ = p5.send_event(AppEvent::PushUi(json));
-                        }
-                    });
-
-                    let c6 = Arc::clone(&client);
-                    let p6 = proxy.clone();
-                    tokio::spawn(async move {
-                        let albums = c6.liked_albums(uid).await;
-                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedAlbums { albums }) {
-                            let _ = p6.send_event(AppEvent::PushUi(json));
                         }
                     });
 
@@ -2116,6 +2081,78 @@ fn apply_dark_titlebar(window: &Window) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_dark_titlebar(_window: &Window) {}
+
+fn spawn_collection_refresh(
+    client: Arc<YandexMusicClient>,
+    proxy: EventLoopProxy<AppEvent>,
+    uid: u64,
+    emit_errors: bool,
+) {
+    let c1 = Arc::clone(&client);
+    let p1 = proxy.clone();
+    tokio::spawn(async move {
+        match c1.liked_tracks(uid).await {
+            Ok((tracks, ids)) => {
+                let views: Vec<TrackView> = tracks.iter().map(api::Track::to_view).collect();
+                let liked_vec: Vec<String> = ids.into_iter().collect();
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedTracks {
+                    tracks: views,
+                    liked_ids: liked_vec,
+                }) {
+                    let _ = p1.send_event(AppEvent::PushUi(json));
+                }
+            }
+            Err(e) if emit_errors => {
+                let msg = format!("Лайки: {e}");
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::Error { message: &msg }) {
+                    let _ = p1.send_event(AppEvent::PushUi(json));
+                }
+            }
+            Err(_) => {}
+        }
+    });
+
+    let c2 = Arc::clone(&client);
+    let p2 = proxy.clone();
+    tokio::spawn(async move {
+        match c2.playlists(uid).await {
+            Ok(pls) => {
+                let summaries: Vec<api::PlaylistSummary> =
+                    pls.iter().map(api::PlaylistSummary::from).collect();
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::Playlists {
+                    playlists: summaries,
+                }) {
+                    let _ = p2.send_event(AppEvent::PushUi(json));
+                }
+            }
+            Err(e) if emit_errors => {
+                let msg = format!("Плейлисты: {e}");
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::Error { message: &msg }) {
+                    let _ = p2.send_event(AppEvent::PushUi(json));
+                }
+            }
+            Err(_) => {}
+        }
+    });
+
+    let c4 = Arc::clone(&client);
+    let p4 = proxy.clone();
+    tokio::spawn(async move {
+        let artists = c4.liked_artists(uid).await;
+        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedArtists { artists }) {
+            let _ = p4.send_event(AppEvent::PushUi(json));
+        }
+    });
+
+    let c6 = Arc::clone(&client);
+    let p6 = proxy.clone();
+    tokio::spawn(async move {
+        let albums = c6.liked_albums(uid).await;
+        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedAlbums { albums }) {
+            let _ = p6.send_event(AppEvent::PushUi(json));
+        }
+    });
+}
 
 fn open_oauth_window(
     event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
