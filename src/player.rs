@@ -109,39 +109,55 @@ impl BiquadBand {
     }
 }
 
-// The audio callback is the sole writer. Keep the last 24 ms of the actual
-// stereo mix, including the volume of both sinks during a transition.
+mod spectrum;
+use spectrum::{Spectrum, FFT_LEN};
+
+const MIX_RATE: u32 = 48000;
 const SCOPE_LEN: usize = 1152;
+// Leave a full window of headroom while the UI copies the latest frames.
+const RING_LEN: usize = FFT_LEN * 2;
 struct Scope {
-    samples: Vec<AtomicI32>,
+    samples: Vec<AtomicU32>,
     cursor: AtomicU64,
 }
 
 impl Scope {
     fn new() -> Self {
         Self {
-            samples: (0..SCOPE_LEN).map(|_| AtomicI32::new(0)).collect(),
+            samples: (0..RING_LEN).map(|_| AtomicU32::new(0)).collect(),
             cursor: AtomicU64::new(0),
         }
     }
     fn push(&self, left: f32, right: f32) {
         let n = self.cursor.load(Ordering::Relaxed);
-        let sample = if left.abs() >= right.abs() {
-            left
-        } else {
-            right
-        };
-        self.samples[n as usize % SCOPE_LEN]
-            .store((sample.clamp(-1., 1.) * 32767.) as i32, Ordering::Relaxed);
+        // The mixer is the sole writer. Publish a stereo pair as one atomic word.
+        let pcm = |v: f32| (v.clamp(-1., 1.) * 32767.) as i16 as u16 as u32;
+        self.samples[n as usize % RING_LEN]
+            .store(pcm(left) | (pcm(right) << 16), Ordering::Relaxed);
         self.cursor.store(n.wrapping_add(1), Ordering::Release);
     }
+    fn recent(&self, len: usize) -> impl Iterator<Item = (i16, i16)> + '_ {
+        let start = self.cursor.load(Ordering::Acquire) as usize % RING_LEN + RING_LEN - len;
+        (start..start + len).map(|i| {
+            let pair = self.samples[i % RING_LEN].load(Ordering::Relaxed);
+            (pair as i16, (pair >> 16) as i16)
+        })
+    }
     fn snapshot(&self) -> Vec<i16> {
-        let start = self.cursor.load(Ordering::Acquire) as usize % SCOPE_LEN;
+        let mut frames = self.recent(SCOPE_LEN);
         (0..SCOPE_LEN)
             .step_by(4)
-            .map(|i| {
-                (i..i + 4)
-                    .map(|k| self.samples[(start + k) % SCOPE_LEN].load(Ordering::Relaxed) as i16)
+            .map(|_| {
+                frames
+                    .by_ref()
+                    .take(4)
+                    .map(|(l, r)| {
+                        if l.unsigned_abs() >= r.unsigned_abs() {
+                            l
+                        } else {
+                            r
+                        }
+                    })
                     .max_by_key(|v| v.unsigned_abs())
                     .unwrap_or_default()
             })
@@ -176,7 +192,7 @@ impl Source for MonitoredMix {
         2
     }
     fn sample_rate(&self) -> u32 {
-        48000
+        MIX_RATE
     }
     fn total_duration(&self) -> Option<Duration> {
         None
@@ -185,6 +201,7 @@ impl Source for MonitoredMix {
 
 pub struct AudioPlayer {
     scope: Arc<Scope>,
+    spectrum: Spectrum,
     tx: Sender<AudioCmd>,
     state: Arc<Mutex<AudioState>>,
     play_seq: Arc<AtomicU64>,
@@ -434,7 +451,7 @@ impl AudioPlayer {
                 }
             };
 
-            let (mixer, inner) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+            let (mixer, inner) = rodio::dynamic_mixer::mixer::<f32>(2, MIX_RATE);
             if let Err(e) = stream_handle.play_raw(MonitoredMix {
                 inner,
                 scope: scope_bg,
@@ -764,6 +781,7 @@ impl AudioPlayer {
 
         Ok(Self {
             scope,
+            spectrum: Spectrum::new(),
             tx,
             state,
             play_seq,
@@ -838,8 +856,12 @@ impl AudioPlayer {
         let _ = self.tx.send(AudioCmd::SetVolume(volume));
     }
 
-    pub fn scope(&self) -> Vec<i16> {
-        self.scope.snapshot()
+    pub fn scope(&mut self, spectrum: bool) -> Vec<i16> {
+        if spectrum {
+            self.spectrum.analyze(&self.scope)
+        } else {
+            self.scope.snapshot()
+        }
     }
 
     pub fn seek(&self, secs: f32) {

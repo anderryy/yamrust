@@ -3780,6 +3780,37 @@
   // At most one frame in flight. All points come from the Rust output mixer.
   let scopeRequest = 0;
   let scopeFrame = 0;
+  const scopeKey = "yamrust.scopeMode";
+  const scopes = document.querySelectorAll("#wave-scope, #focus-scope");
+  let spectrum = true;
+  try { spectrum = localStorage.getItem(scopeKey) !== "waveform"; } catch {}
+
+  function labelScopes() {
+    const label = spectrum
+      ? "Спектр частот · Нажмите для перехода к осциллограмме"
+      : "Осциллограмма · Нажмите для перехода к спектру частот";
+    for (const canvas of scopes) {
+      canvas.title = label;
+      canvas.setAttribute("aria-label", label);
+    }
+  }
+  labelScopes();
+  for (const canvas of scopes) {
+    canvas.addEventListener("click", () => {
+      spectrum = !spectrum;
+      try { localStorage.setItem(scopeKey, spectrum ? "spectrum" : "waveform"); } catch {}
+      labelScopes();
+      drawScope(canvas, null);
+      syncScope();
+    });
+    canvas.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!e.repeat) canvas.click();
+    });
+  }
+
   function activeScope() {
     if (document.hidden || els.appView.hidden) return null;
     if (state.focusOpen) {
@@ -3804,15 +3835,28 @@
     ctx.lineWidth = 1.15;
     ctx.lineJoin = "round";
     ctx.beginPath();
-    if (samples?.length > 1) {
+    const baseline = height * (spectrum ? 0.94 : 0.5);
+    if (spectrum && samples?.length > 1) {
+      // Smooth between neighbouring frequencies only, never delay the next beat.
+      const step = width / (samples.length - 1);
+      const y = value => baseline - height * 0.88 * value / 32767;
+      let prev = y(samples[0]);
+      ctx.moveTo(0, prev);
+      for (let i = 1; i < samples.length; i++) {
+        const next = y(samples[i]);
+        ctx.quadraticCurveTo((i - 1) * step, prev, (i - 0.5) * step, (prev + next) / 2);
+        prev = next;
+      }
+      ctx.lineTo(width, prev);
+    } else if (samples?.length > 1) {
       samples.forEach((value, i) => {
         const x = width * i / (samples.length - 1);
         const y = height * (0.5 - 0.47 * value / 32768);
         if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
       });
     } else {
-      ctx.moveTo(0, height / 2);
-      ctx.lineTo(width, height / 2);
+      ctx.moveTo(0, baseline);
+      ctx.lineTo(width, baseline);
     }
     ctx.stroke();
   }
@@ -3829,7 +3873,7 @@
       scopeFrame = 0;
       if (!activeScope() || !state.isLoaded || state.isPaused || !state.volume) return;
       scopeRequest = performance.now();
-      sendIpc({ cmd: "scope" });
+      sendIpc({ cmd: "scope", spectrum });
     });
   }
   window.addEventListener("resize", syncScope);
@@ -4730,7 +4774,9 @@
       case "scope": {
         scopeRequest = 0;
         const canvas = activeScope();
-        if (canvas && state.isLoaded && !state.isPaused && state.volume) drawScope(canvas, ev.samples);
+        if (canvas && ev.spectrum === spectrum && state.isLoaded && !state.isPaused && state.volume) {
+          drawScope(canvas, ev.samples);
+        }
         syncScope();
         break;
       }

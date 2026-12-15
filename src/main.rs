@@ -163,7 +163,10 @@ enum IpcCommand {
     LoadReleases {
         artist_id: String,
     },
-    Scope,
+    Scope {
+        #[serde(default)]
+        spectrum: bool,
+    },
     LoadAlbum {
         album_id: String,
     },
@@ -399,6 +402,7 @@ enum UiOutEvent<'a> {
     },
     Scope {
         samples: Vec<i16>,
+        spectrum: bool,
     },
     Releases {
         artist_id: &'a str,
@@ -1027,13 +1031,13 @@ impl AppState {
                     repeat: self.repeat,
                 });
             }
-            IpcCommand::Scope => {
+            IpcCommand::Scope { spectrum } => {
                 let samples = self
                     .player
-                    .as_ref()
-                    .map(AudioPlayer::scope)
+                    .as_mut()
+                    .map(|player| player.scope(spectrum))
                     .unwrap_or_default();
-                self.emit(&UiOutEvent::Scope { samples });
+                self.emit(&UiOutEvent::Scope { samples, spectrum });
             }
             IpcCommand::Seek { secs } => {
                 if !secs.is_finite() {

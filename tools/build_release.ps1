@@ -12,7 +12,8 @@ try {
     }
     $metadata = cargo metadata --format-version 1 --locked --filter-platform $triple
     if ($LASTEXITCODE) {throw 'Could not resolve locked dependencies'}
-    $packages = ($metadata | ConvertFrom-Json).packages
+    $workspace = $metadata | ConvertFrom-Json
+    $packages = $workspace.packages
     if ($triple.EndsWith('-gnu')) {
         $sdk = @($packages | Where-Object name -eq 'webview2-com-sys')
         if ($sdk.Count -ne 1) {throw 'Expected one WebView2 SDK version'}
@@ -27,10 +28,10 @@ try {
     $env:YAMRUST_SETUP_PAYLOAD = $null
     cargo build --locked --release --bin yamrust
     if ($LASTEXITCODE) {throw 'Client build failed'}
-    $release = Join-Path $root 'target\release'
+    $release = Join-Path $workspace.target_directory 'release'
     Copy-Item -Recurse -Force ui,assets $release
     $payload = Join-Path $release 'yamrust_payload.bin'
-    & "$PSScriptRoot\pack_payload.ps1" -OutFile $payload
+    & "$PSScriptRoot\pack_payload.ps1" -OutFile $payload -ClientExe (Join-Path $release 'yamrust.exe')
     $env:YAMRUST_SETUP_PAYLOAD = $payload
     cargo build --locked --release --bin yamrust-setup
     if ($LASTEXITCODE) {throw 'Installer build failed'}

@@ -21,7 +21,11 @@ with sync_playwright() as pw:
     page.on("pageerror", lambda e: (errors.append(str(e)),print(e)))
     page.add_init_script("""window.sent=[];window.ipc={postMessage:s=>{
       const cmd=JSON.parse(s); if(cmd.cmd==='scope'){
-        setTimeout(()=>window.__yamEvent({type:'scope',samples:[0,-12000,5000,-15000,0]}),1);
+        window.lastSpectrum = cmd.spectrum;
+        const samples = cmd.spectrum
+          ? [0,5000,10000,30000,9000,7000,18000,12000,13000,4000,7500,15000,7000,6000,0]
+          : [0,-12000,5000,-15000,0];
+        setTimeout(()=>window.__yamEvent({type:'scope',spectrum:cmd.spectrum,samples}),1);
       }else sent.push(cmd);
     }}""")
     page.goto((root/"ui"/"index.html").as_uri())
@@ -35,7 +39,7 @@ with sync_playwright() as pw:
         emit("queue_updated", tracks=tracks, index=2, source=source)
         emit("now_playing", track=tracks[2], index=2, loading=False)
         emit("playback_tick", position_secs=3, is_loaded=True, is_paused=False)
-    emit("ready",version="0.4.0",volume=.8)
+    emit("ready",version="0.5.0",volume=.8)
     click("#btn-oauth")
     assert last()["cmd"]=="open_oauth"
     click("#btn-oauth")
@@ -48,10 +52,27 @@ with sync_playwright() as pw:
     assert last()["cmd"]=="set_wave_settings" and last()["mood_energy"]=="sad"
     play("wave")
     click("#btn-close-queue")
-    page.wait_for_timeout(120)
+    page.wait_for_function("window.lastSpectrum === true")
+    # Check actual pixels above half height, then verify an immediate flat line on pause.
+    high_peak = """() => {
+        const c = document.querySelector('#wave-scope');
+        return c.getContext('2d').getImageData(0,0,c.width,c.height/2).data.some(x=>x);
+    }"""
+    page.wait_for_function(high_peak)
     assert page.locator("#wave-scope").evaluate("c=>c.width===c.clientWidth")
+    emit("playback_tick", position_secs=3, is_loaded=True, is_paused=True)
+    assert not page.evaluate(high_peak)
+    emit("playback_tick", position_secs=3, is_loaded=True, is_paused=False)
+    click("#wave-scope")
+    page.wait_for_function("window.lastSpectrum === false")
+    assert page.evaluate("localStorage.getItem('yamrust.scopeMode')")=="waveform"
     click("#btn-wave-expand")
     assert page.is_visible("#focus-scope")
+    assert page.locator("#focus-scope").get_attribute("aria-label").startswith("Осциллограмма")
+    click("#focus-scope")
+    page.wait_for_function("window.lastSpectrum === true")
+    assert page.evaluate("localStorage.getItem('yamrust.scopeMode')")=="spectrum"
+    assert page.locator("#wave-scope").get_attribute("aria-label").startswith("Спектр")
     click("#btn-focus-tab-lyrics")
     assert not page.is_visible("#focus-scope") and page.is_visible("#focus-lyrics-pane")
     click("#btn-focus-close")

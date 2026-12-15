@@ -1,12 +1,13 @@
 param(
-  [string]$OutFile = (Join-Path $PSScriptRoot "..\target\release\yamrust_payload.bin")
+  [string]$OutFile = (Join-Path $PSScriptRoot "..\target\release\yamrust_payload.bin"),
+  [string]$ClientExe = (Join-Path $PSScriptRoot "..\target\release\yamrust.exe")
 )
 
 $ErrorActionPreference = "Stop"
 
 $root = Split-Path -Parent $PSScriptRoot
 $files = @(
-  @{ Src = "$root\target\release\yamrust.exe"; Rel = "yamrust.exe" },
+  @{ Src = $ClientExe; Rel = "yamrust.exe" },
   @{ Src = "$root\ui\index.html"; Rel = "ui/index.html" },
   @{ Src = "$root\ui\tokens.css"; Rel = "ui/tokens.css" },
   @{ Src = "$root\ui\base.css"; Rel = "ui/base.css" },
