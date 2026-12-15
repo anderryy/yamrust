@@ -187,6 +187,7 @@ enum IpcCommand {
     WinMinimize,
     WinToggleMaximize,
     WinClose,
+    OpenExternalUrl { url: String },
     CheckUpdates {
         #[serde(default)]
         silent: bool,
@@ -1293,6 +1294,13 @@ impl AppState {
             }
             IpcCommand::WinClose => {
                 let _ = self.proxy.send_event(AppEvent::WinClose);
+            }
+            IpcCommand::OpenExternalUrl { url } => {
+                if url == "https://github.com/anderryy"
+                    || url == "https://github.com/anderryy/yamrust"
+                {
+                    open_url_in_system_browser(&url);
+                }
             }
             IpcCommand::CheckUpdates { silent } => {
                 self.spawn_update_check(silent);

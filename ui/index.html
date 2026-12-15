@@ -73,12 +73,50 @@
   <div id="app-view" class="app-shell is-wave-tab" hidden>
     <!-- FLOATING TOP ISLANDS -->
     <header class="floating-top" data-win-drag="true">
-      <button id="btn-brand-home" type="button" class="top-brand-island glass-pill" aria-label="На Мою волну">
-        <span class="brand-logo" aria-hidden="true">
-          <svg viewBox="0 0 100 100"><polygon fill="currentColor" points="56.6,3.9 66.8,23.8 74.6,10.5 74.6,27.7 87.9,22.3 79.3,34.4 94.1,37.1 94.9,38.7 80.9,42.6 95.7,55.1 78.9,49.2 90.6,71.1 89.8,72.7 73.8,55.5 78.1,85.2 76.6,87.1 66.4,57.0 50.4,94.5 47.7,95.7 55.9,54.7 12.5,77.7 11.3,75.8 47.3,46.1 4.3,41.0 4.3,39.1 45.7,35.5 16.4,17.2 50.8,27.3 34.8,5.9 58.2,23.0"/></svg>
-        </span>
-        <span>YamRust</span>
-      </button>
+      <div class="brand-menu-wrap">
+        <button id="btn-brand-home" type="button" class="top-brand-island glass-pill" aria-label="О приложении YamRust" aria-expanded="false" aria-haspopup="dialog">
+          <span class="brand-logo" aria-hidden="true">
+            <svg viewBox="0 0 100 100"><polygon fill="currentColor" points="56.6,3.9 66.8,23.8 74.6,10.5 74.6,27.7 87.9,22.3 79.3,34.4 94.1,37.1 94.9,38.7 80.9,42.6 95.7,55.1 78.9,49.2 90.6,71.1 89.8,72.7 73.8,55.5 78.1,85.2 76.6,87.1 66.4,57.0 50.4,94.5 47.7,95.7 55.9,54.7 12.5,77.7 11.3,75.8 47.3,46.1 4.3,41.0 4.3,39.1 45.7,35.5 16.4,17.2 50.8,27.3 34.8,5.9 58.2,23.0"/></svg>
+          </span>
+          <span>YamRust</span>
+          <span id="brand-update-badge" class="update-pill" title="Доступно обновление" aria-hidden="true" hidden>↑</span>
+        </button>
+
+        <div id="brand-popover" class="brand-popover glass-pill" role="dialog" aria-label="О приложении YamRust" hidden>
+          <div class="brand-popover__head">
+            <span class="brand-logo brand-logo--lg" aria-hidden="true">
+              <svg viewBox="0 0 100 100"><polygon fill="currentColor" points="56.6,3.9 66.8,23.8 74.6,10.5 74.6,27.7 87.9,22.3 79.3,34.4 94.1,37.1 94.9,38.7 80.9,42.6 95.7,55.1 78.9,49.2 90.6,71.1 89.8,72.7 73.8,55.5 78.1,85.2 76.6,87.1 66.4,57.0 50.4,94.5 47.7,95.7 55.9,54.7 12.5,77.7 11.3,75.8 47.3,46.1 4.3,41.0 4.3,39.1 45.7,35.5 16.4,17.2 50.8,27.3 34.8,5.9 58.2,23.0"/></svg>
+            </span>
+            <div class="brand-popover__title-wrap">
+              <span class="brand-popover__name">YamRust</span>
+              <span class="brand-popover__sub">Клиент Яндекс Музыки на Rust</span>
+            </div>
+          </div>
+
+          <div class="brand-popover__rows">
+            <div class="brand-popover__row">
+              <span>Разработчик</span>
+              <button id="btn-open-developer" type="button" class="brand-popover__link">anderryy</button>
+            </div>
+            <div class="brand-popover__row">
+              <span>Версия</span>
+              <span id="app-version-label" class="num">v0.3.4</span>
+            </div>
+            <div class="brand-popover__row">
+              <span>Стек</span>
+              <span>Rust, WebView2, rodio</span>
+            </div>
+          </div>
+
+          <div class="brand-popover__updates">
+            <button id="btn-check-updates" type="button" class="btn btn--glass btn--sm brand-popover__action">Проверить обновления</button>
+            <p id="update-status-text" class="user-popover__upd-status" hidden></p>
+            <button id="btn-install-update" type="button" class="btn btn--primary btn--sm brand-popover__action" hidden>Скачать и установить</button>
+          </div>
+
+          <button id="btn-open-github" type="button" class="btn btn--ghost btn--sm brand-popover__action">Открыть GitHub</button>
+        </div>
+      </div>
 
       <nav class="nav-island glass-pill" aria-label="Разделы">
         <div class="nav-indicator" id="nav-indicator" aria-hidden="true"></div>
@@ -98,7 +136,6 @@
               <span id="account-name" class="user-island__name">Аккаунт</span>
               <span id="account-plus-badge" class="plus-badge" hidden>+ Плюс</span>
             </span>
-            <span id="account-update-badge" class="update-pill" title="Доступно обновление" aria-hidden="true" hidden>↑</span>
           </button>
           <div id="user-popover" class="user-popover glass-pill" role="menu" hidden>
             <div class="user-popover__profile">
@@ -110,15 +147,6 @@
                 <span id="popover-plan-badge" class="plus-badge" hidden>+ Плюс</span>
                 <span id="popover-plan" class="user-popover__plan">Базовый доступ</span>
               </div>
-            </div>
-            <div class="user-popover__updates">
-              <div class="user-popover__ver-row">
-                <span>Версия</span>
-                <span id="app-version-label" class="num">v0.3.3</span>
-              </div>
-              <button id="btn-check-updates" type="button" class="btn btn--glass btn--sm user-popover__action" role="menuitem">Проверить обновления</button>
-              <p id="update-status-text" class="user-popover__upd-status" hidden></p>
-              <button id="btn-install-update" type="button" class="btn btn--primary btn--sm user-popover__action" hidden>Скачать и установить</button>
             </div>
             <button id="btn-logout" type="button" class="btn btn--ghost btn--sm user-popover__logout" role="menuitem">Выйти из аккаунта</button>
           </div>

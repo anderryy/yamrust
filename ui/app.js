@@ -81,7 +81,7 @@
     currentAlbumPage: null,
     ctxTarget: null,
     plModalMode: null,
-    appVersion: "0.3.3",
+    appVersion: "0.3.4",
     pendingUpdate: null,
     updateBannerDismissed: false,
     lastRenderedTrackId: null,
@@ -100,6 +100,10 @@
     navIndicator: document.getElementById("nav-indicator"),
     navTabs: Array.from(document.querySelectorAll(".nav-tab")),
     btnBrandHome: document.getElementById("btn-brand-home"),
+    brandPopover: document.getElementById("brand-popover"),
+    brandUpdateBadge: document.getElementById("brand-update-badge"),
+    btnOpenDeveloper: document.getElementById("btn-open-developer"),
+    btnOpenGithub: document.getElementById("btn-open-github"),
     winDragZones: Array.from(document.querySelectorAll("[data-win-drag]")),
     btnWinMin: document.getElementById("btn-win-min"),
     btnWinMax: document.getElementById("btn-win-max"),
@@ -113,7 +117,6 @@
     accountAvatarLetter: document.getElementById("account-avatar-letter"),
     accountName: document.getElementById("account-name"),
     accountPlusBadge: document.getElementById("account-plus-badge"),
-    accountUpdateBadge: document.getElementById("account-update-badge"),
     popoverAvatar: document.getElementById("popover-avatar"),
     popoverAvatarLetter: document.getElementById("popover-avatar-letter"),
     popoverName: document.getElementById("popover-name"),
@@ -833,6 +836,10 @@
   }
 
   function closeWavePopovers(except = "") {
+    if (except !== "brand" && els.brandPopover && !els.brandPopover.hidden) {
+      els.brandPopover.hidden = true;
+      els.btnBrandHome.setAttribute("aria-expanded", "false");
+    }
     if (except !== "user" && !els.userPopover.hidden) {
       els.userPopover.hidden = true;
       els.btnUserMenu.setAttribute("aria-expanded", "false");
@@ -2770,11 +2777,29 @@
   });
 
   if (els.btnBrandHome) {
-    els.btnBrandHome.addEventListener("click", () => switchTab("wave"));
+    els.btnBrandHome.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const nextHidden = !els.brandPopover.hidden;
+      if (!nextHidden) closeWavePopovers("brand");
+      els.brandPopover.hidden = nextHidden;
+      els.btnBrandHome.setAttribute("aria-expanded", nextHidden ? "false" : "true");
+    });
+  }
+
+  if (els.btnOpenDeveloper) {
+    els.btnOpenDeveloper.addEventListener("click", () => {
+      sendIpc({ cmd: "open_external_url", url: "https://github.com/anderryy" });
+    });
+  }
+
+  if (els.btnOpenGithub) {
+    els.btnOpenGithub.addEventListener("click", () => {
+      sendIpc({ cmd: "open_external_url", url: "https://github.com/anderryy/yamrust" });
+    });
   }
 
   const DRAG_IGNORE_SELECTOR =
-    "button, a, input, select, textarea, [role='button'], .user-popover, .track-ctx-menu, .focus-drawer, .tune-drawer, .wave-track-capsule, .wave-vol-popover, .wave-tune-popover, .wave-art, .wave-dock, .auth-dock, .token-drawer, .nav-island";
+    "button, a, input, select, textarea, [role='button'], .brand-popover, .user-popover, .track-ctx-menu, .focus-drawer, .tune-drawer, .wave-track-capsule, .wave-vol-popover, .wave-tune-popover, .wave-art, .wave-dock, .auth-dock, .token-drawer, .nav-island";
 
   els.winDragZones.forEach((zone) => {
     const isTopbar =
@@ -2795,7 +2820,7 @@
       zone.addEventListener(
         "wheel",
         (e) => {
-          if (state.activeTab === "wave" || e.target.closest(".user-popover")) return;
+          if (state.activeTab === "wave" || e.target.closest(".user-popover, .brand-popover")) return;
           if (els.mainScroll) {
             els.mainScroll.scrollBy({ top: e.deltaY, left: e.deltaX, behavior: "auto" });
           }
@@ -3122,6 +3147,10 @@
   });
 
   document.addEventListener("click", (e) => {
+    if (els.brandPopover && !els.brandPopover.hidden && !els.brandPopover.contains(e.target) && !els.btnBrandHome.contains(e.target)) {
+      els.brandPopover.hidden = true;
+      els.btnBrandHome.setAttribute("aria-expanded", "false");
+    }
     if (!els.userPopover.hidden && !els.userPopover.contains(e.target) && !els.btnUserMenu.contains(e.target)) {
       els.userPopover.hidden = true;
       els.btnUserMenu.setAttribute("aria-expanded", "false");
@@ -3986,6 +4015,16 @@
         closeFocusOverlay();
         return;
       }
+      if (els.brandPopover && !els.brandPopover.hidden) {
+        els.brandPopover.hidden = true;
+        els.btnBrandHome.setAttribute("aria-expanded", "false");
+        return;
+      }
+      if (!els.userPopover.hidden) {
+        els.userPopover.hidden = true;
+        els.btnUserMenu.setAttribute("aria-expanded", "false");
+        return;
+      }
       if (!els.moodCapsule.hidden) {
         els.moodCapsule.hidden = true;
         els.btnWaveTune.classList.remove("is-active");
@@ -4083,7 +4122,7 @@
         if (ev.status === "up_to_date") {
           els.btnCheckUpdates.disabled = false;
           els.btnInstallUpdate.hidden = true;
-          els.accountUpdateBadge.hidden = true;
+          if (els.brandUpdateBadge) els.brandUpdateBadge.hidden = true;
           els.updateBanner.hidden = true;
           state.pendingUpdate = null;
           els.updateStatusText.textContent = "Установлена актуальная версия (v" + state.appVersion + ")";
@@ -4093,7 +4132,7 @@
           state.pendingUpdate = { url: ev.asset_url, asset_name: ev.asset_name || "YamRust-Setup.exe" };
           els.btnInstallUpdate.hidden = false;
           els.btnInstallUpdate.disabled = false;
-          els.accountUpdateBadge.hidden = false;
+          if (els.brandUpdateBadge) els.brandUpdateBadge.hidden = false;
           els.updateStatusText.textContent = "Доступна версия " + verStr;
           els.updateBannerText.textContent = "Доступно обновление";
           els.updateBannerVer.textContent = verStr;
