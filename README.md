@@ -30,7 +30,7 @@
 
 ## Сборка и запуск из исходников
 
-Требуются установленные [Rust](https://rustup.rs/) и WebView2 (встроен в Windows 10/11).
+Для запуска нужен [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/). Для сборки под Windows x64 установите [Rust](https://rustup.rs/) с MSVC или LLVM-MinGW. При сборке GNU нужен линкер LLD с поддержкой `--delayload`.
 
 Вход использует OAuth с PKCE. Сборка содержит публичный Client ID YamRust. Чтобы использовать другую регистрацию, задайте `YAMRUST_CLIENT_ID` перед сборкой. Для неё нужны права `login:info`, `music:api-public` и точный Redirect URI `http://127.0.0.1:48653/callback`. Секрет приложения не требуется. На время входа клиент слушает только локальный адрес в течение пяти минут. Полнота каталога и доступ к аудио зависят от прав аккаунта.
 
@@ -38,15 +38,13 @@
 # Юнит-тесты
 cargo test
 
-# Сборка клиента
-cargo build --release --bin yamrust
-Copy-Item -Recurse -Force ui,assets .\target\release\
-
-# Упаковка файлов и сборка установщика YamRust-Setup.exe
-.\tools\pack_payload.ps1
-$env:YAMRUST_SETUP_PAYLOAD = "$PWD\target\release\yamrust_payload.bin"
-cargo build --release --bin yamrust-setup
+# Сборка клиента и установщика с проверкой запуска в пустой папке
+.\tools\build_release.ps1
 ```
+
+Для распространения используйте `target/release/yamrust-setup.exe`. Для запуска без установки оставьте `yamrust.exe` рядом с папками `ui` и `assets`. Скрипт проверяет оба EXE через `--check-webview` без входа в аккаунт или установки.
+
+MSVC подключает загрузчик WebView2 статически. Для LLVM-MinGW скрипт берёт подписанный Microsoft `WebView2Loader.dll` из версии SDK в Cargo.lock и встраивает его в оба EXE. При запуске загрузчик сохраняется в `%LOCALAPPDATA%\YamRust\runtime` и проверяется перед использованием. Обычная сборка GNU через `cargo build` без скрипта требует отдельной DLL.
 
 Для проверки интерфейса установите Python, Playwright и Chrome. Команда `python tools/check_ui.py` запускает локальные сценарии без входа и сохраняет снимки в `target/ui-checks`.
 

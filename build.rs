@@ -3,6 +3,22 @@ use std::fs;
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(bundled_webview_loader)");
+    println!("cargo:rerun-if-env-changed=YAMRUST_WEBVIEW2_LOADER");
+    // webview2-com-sys links the loader statically on MSVC, dynamically on GNU.
+    // The LLVM-MinGW release script supplies the matching Microsoft binary.
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu") {
+        if let Ok(path) = env::var("YAMRUST_WEBVIEW2_LOADER") {
+            assert!(
+                std::path::Path::new(&path).is_file(),
+                "Missing WebView2 loader"
+            );
+            println!("cargo:rerun-if-changed={path}");
+            println!("cargo:rustc-cfg=bundled_webview_loader");
+            println!("cargo:rustc-link-arg=-Wl,--delayload=WebView2Loader.dll");
+            println!("cargo:rustc-link-arg=-ldelayimp");
+        }
+    }
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-env-changed=YAMRUST_SETUP_PAYLOAD");
 

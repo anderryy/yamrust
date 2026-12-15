@@ -8,6 +8,8 @@ mod player;
 mod smtc;
 mod taskbar;
 mod tray;
+#[cfg(bundled_webview_loader)]
+mod webview_loader;
 
 use api::{TrackView, YandexMusicClient};
 use config::{load_config, local_data_dir, save_config, AppConfig};
@@ -2691,6 +2693,16 @@ fn open_url_in_system_browser(url: &str) -> bool {
 }
 
 fn main() {
+    #[cfg(bundled_webview_loader)]
+    if !webview_loader::ready() {
+        std::process::exit(1);
+    }
+    if std::env::args_os().any(|arg| arg == "--check-webview") {
+        if wry::webview_version().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     let data_dir = local_data_dir();
     smtc::register_windows_app_identity(&data_dir);
 

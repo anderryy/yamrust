@@ -1,5 +1,9 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(bundled_webview_loader)]
+#[path = "../webview_loader.rs"]
+mod webview_loader;
+
 use flate2::read::DeflateDecoder;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -1138,6 +1142,16 @@ fn main() {
         return;
     }
 
+    #[cfg(bundled_webview_loader)]
+    if !webview_loader::ready() {
+        std::process::exit(1);
+    }
+    if args.iter().any(|arg| arg == "--check-webview") {
+        if PAYLOAD_BYTES.is_empty() || wry::webview_version().is_err() {
+            std::process::exit(2);
+        }
+        return;
+    }
     let event_loop = EventLoopBuilder::<SetupEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
