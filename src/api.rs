@@ -72,6 +72,32 @@ impl Artist {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Credit {
+    pub id: Option<String>,
+    pub name: String,
+}
+
+fn credits(artists: &[Artist]) -> Vec<Credit> {
+    artists
+        .iter()
+        .map(|a| Credit {
+            id: a.id_str(),
+            name: a.name.clone(),
+        })
+        .collect()
+}
+
+fn label_names(labels: &[serde_json::Value]) -> Vec<String> {
+    labels
+        .iter()
+        .filter_map(|v| v.as_str().or_else(|| v.get("name")?.as_str()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Album {
     #[serde(default)]
@@ -90,6 +116,8 @@ pub struct Album {
     #[serde(default)]
     pub artists: Vec<Artist>,
     #[serde(default)]
+    pub labels: Option<Vec<serde_json::Value>>,
+    #[serde(default)]
     pub volumes: Vec<Vec<Track>>,
 }
 
@@ -98,6 +126,8 @@ pub struct AlbumSummary {
     pub id: String,
     pub title: String,
     pub artists: String,
+    #[serde(default)]
+    pub credits: Vec<Credit>,
     pub artist_id: Option<String>,
     pub cover_url: Option<String>,
     pub year: Option<u32>,
@@ -142,6 +172,7 @@ impl Album {
             id,
             title,
             artists: self.artists_display(),
+            credits: credits(&self.artists),
             artist_id: self.artists.first().and_then(Artist::id_str),
             cover_url: self.cover_url("400x400"),
             year: self.year,
@@ -174,6 +205,8 @@ pub struct TrackView {
     pub id: String,
     pub title: String,
     pub artists: String,
+    #[serde(default)]
+    pub credits: Vec<Credit>,
     pub album: String,
     pub duration_secs: f32,
     pub cover_sm: Option<String>,
@@ -235,15 +268,12 @@ impl Track {
     }
 
     pub fn primary_artist_cover(&self, size: &str) -> Option<String> {
-        let raw = self
-            .artists
-            .first()
-            .and_then(|a| {
-                a.cutout_cover
-                    .as_ref()
-                    .and_then(|c| c.uri.as_deref())
-                    .or_else(|| a.cover.as_ref().and_then(|c| c.uri.as_deref()))
-            })?;
+        let raw = self.artists.first().and_then(|a| {
+            a.cutout_cover
+                .as_ref()
+                .and_then(|c| c.uri.as_deref())
+                .or_else(|| a.cover.as_ref().and_then(|c| c.uri.as_deref()))
+        })?;
         Some(normalize_yandex_image_url(raw, size))
     }
 
@@ -271,6 +301,7 @@ impl Track {
             id: self.id_str(),
             title: self.title.clone(),
             artists: self.artists_display(),
+            credits: credits(&self.artists),
             album: self.album_display(),
             duration_secs: self.duration_secs(),
             cover_sm: self.cover_url("100x100"),
@@ -344,7 +375,13 @@ impl From<&Playlist> for PlaylistSummary {
         let raw_cover = pl
             .cover
             .as_ref()
-            .and_then(|c| c.uri.as_deref().or_else(|| c.items_uri.as_ref().and_then(|v| v.first().map(String::as_str))))
+            .and_then(|c| {
+                c.uri.as_deref().or_else(|| {
+                    c.items_uri
+                        .as_ref()
+                        .and_then(|v| v.first().map(String::as_str))
+                })
+            })
             .or(pl.og_image.as_deref());
         let cover_url = raw_cover.map(|raw| normalize_yandex_image_url(raw, "400x400"));
         Self {
@@ -628,6 +665,8 @@ pub struct ArtistPageData {
     pub name: String,
     pub cover_url: Option<String>,
     pub likes_count: Option<u64>,
+    pub monthly_listeners: Option<u64>,
+    pub play_count: Option<u64>,
     pub popular_tracks: Vec<TrackView>,
     pub albums: Vec<AlbumSummary>,
     pub compilations: Vec<AlbumSummary>,
@@ -639,18 +678,22 @@ pub struct AlbumPageData {
     pub id: String,
     pub title: String,
     pub artists: String,
+    #[serde(default)]
+    pub credits: Vec<Credit>,
     pub artist_id: Option<String>,
     pub cover_url: Option<String>,
     pub year: Option<u32>,
     pub genre: Option<String>,
     pub album_type: Option<String>,
     pub explicit: bool,
+    pub labels: Vec<String>,
     pub tracks: Vec<TrackView>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ArtistBriefInfo {
     artist: Option<Artist>,
+    stats: Option<serde_json::Value>,
     #[serde(default, rename = "allCovers")]
     all_covers: Vec<ArtistCover>,
     #[serde(default, rename = "popularTracks")]
@@ -666,6 +709,7 @@ struct ArtistBriefInfo {
 #[derive(Debug, Deserialize)]
 struct DownloadInfoItem {
     codec: String,
+    preview: Option<bool>,
     #[serde(rename = "bitrateInKbps")]
     bitrate_in_kbps: u32,
     #[serde(rename = "downloadInfoUrl")]
@@ -776,7 +820,8 @@ impl YandexMusicClient {
                     match resp.text().await {
                         Ok(body) => return Ok((status, body)),
                         Err(e) => {
-                            last_err = format!("Ошибка чтения ответа: {}", format_reqwest_error(&e));
+                            last_err =
+                                format!("Ошибка чтения ответа: {}", format_reqwest_error(&e));
                         }
                     }
                 }
@@ -840,8 +885,10 @@ impl YandexMusicClient {
             resp.json::<PassportInfo>().await.ok()
         };
 
-        let (status_res, passport) =
-            tokio::join!(self.get_json::<AccountStatusResult>("/account/status"), passport_fut);
+        let (status_res, passport) = tokio::join!(
+            self.get_json::<AccountStatusResult>("/account/status"),
+            passport_fut
+        );
         let res = status_res?;
         let acc = res
             .account
@@ -861,7 +908,9 @@ impl YandexMusicClient {
             if empty || id.trim().is_empty() {
                 None
             } else {
-                Some(format!("https://avatars.yandex.net/get-yapic/{id}/islands-200"))
+                Some(format!(
+                    "https://avatars.yandex.net/get-yapic/{id}/islands-200"
+                ))
             }
         });
         Ok(AccountInfo {
@@ -949,18 +998,15 @@ impl YandexMusicClient {
     }
 
     pub async fn playlists(&self, uid: u64) -> Result<Vec<Playlist>, String> {
-        self.get_json(&format!("/users/{uid}/playlists/list"))
-            .await
+        self.get_json(&format!("/users/{uid}/playlists/list")).await
     }
 
     pub async fn liked_artists(&self, uid: u64) -> Vec<LikedArtistSummary> {
-        let entries: Vec<LikedArtistEntry> = match self
-            .get_json(&format!("/users/{uid}/likes/artists"))
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
+        let entries: Vec<LikedArtistEntry> =
+            match self.get_json(&format!("/users/{uid}/likes/artists")).await {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
         entries
             .into_iter()
             .filter_map(|e| {
@@ -1183,7 +1229,10 @@ impl YandexMusicClient {
 
         let mut personal_playlists = Vec::new();
         if let Ok(feed_val) = feed_res {
-            if let Some(arr) = feed_val.get("generatedPlaylists").and_then(|v| v.as_array()) {
+            if let Some(arr) = feed_val
+                .get("generatedPlaylists")
+                .and_then(|v| v.as_array())
+            {
                 for item in arr {
                     let kind_str = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
                     if kind_str.contains("podcast") {
@@ -1246,13 +1295,15 @@ impl YandexMusicClient {
                         continue;
                     };
                     match btype {
-                        "personal-playlists" | "personalplaylists" if personal_playlists.is_empty() => {
+                        "personal-playlists" | "personalplaylists"
+                            if personal_playlists.is_empty() =>
+                        {
                             for ent in entities {
-                                let pl_node = ent
-                                    .get("data")
-                                    .and_then(|d| d.get("data").or(Some(d)));
+                                let pl_node =
+                                    ent.get("data").and_then(|d| d.get("data").or(Some(d)));
                                 if let Some(val) = pl_node {
-                                    if let Ok(pl) = serde_json::from_value::<Playlist>(val.clone()) {
+                                    if let Ok(pl) = serde_json::from_value::<Playlist>(val.clone())
+                                    {
                                         personal_playlists.push(PlaylistSummary::from(&pl));
                                     }
                                 }
@@ -1272,7 +1323,8 @@ impl YandexMusicClient {
                         "new-playlists" => {
                             for ent in entities {
                                 if let Some(val) = ent.get("data") {
-                                    if let Ok(pl) = serde_json::from_value::<Playlist>(val.clone()) {
+                                    if let Ok(pl) = serde_json::from_value::<Playlist>(val.clone())
+                                    {
                                         new_playlists.push(PlaylistSummary::from(&pl));
                                     }
                                 }
@@ -1307,20 +1359,21 @@ impl YandexMusicClient {
 
     pub async fn search_all(&self, query: &str) -> Result<SearchAllData, String> {
         let (status, body) = self
-            .send_get_raw("/search", Some(&[("text", query), ("type", "all"), ("page", "0")]))
+            .send_get_raw(
+                "/search",
+                Some(&[("text", query), ("type", "all"), ("page", "0")]),
+            )
             .await?;
         let res: serde_json::Value = decode_api_response("/search", status, &body)?;
         Ok(parse_search_all_value(query, &res))
     }
 
     pub async fn rotor_stations(&self) -> Vec<RotorStationSummary> {
-        let entries: Vec<RotorStationEntry> = match self
-            .get_json("/rotor/stations/list?language=ru")
-            .await
-        {
-            Ok(v) => v,
-            Err(_) => return Vec::new(),
-        };
+        let entries: Vec<RotorStationEntry> =
+            match self.get_json("/rotor/stations/list?language=ru").await {
+                Ok(v) => v,
+                Err(_) => return Vec::new(),
+            };
         entries
             .into_iter()
             .filter_map(|e| {
@@ -1415,9 +1468,7 @@ impl YandexMusicClient {
         if batch_id.is_empty() {
             return Ok(());
         }
-        let url = format!(
-            "{BASE_URL}/rotor/station/user:onyourwave/feedback?batch-id={batch_id}"
-        );
+        let url = format!("{BASE_URL}/rotor/station/user:onyourwave/feedback?batch-id={batch_id}");
         let mut payload = serde_json::json!({
             "type": event_type,
             "timestamp": "2026-01-01T00:00:00+00:00"
@@ -1473,6 +1524,14 @@ impl YandexMusicClient {
             name: artist.name,
             cover_url,
             likes_count: artist.likes_count,
+            monthly_listeners: info
+                .stats
+                .as_ref()
+                .and_then(|s| s.get("lastMonthListeners")?.as_u64()),
+            play_count: info
+                .stats
+                .as_ref()
+                .and_then(|s| s.get("playCount")?.as_u64()),
             popular_tracks: info.popular_tracks.iter().map(Track::to_view).collect(),
             albums: info.albums.iter().filter_map(Album::to_summary).collect(),
             compilations: info
@@ -1486,6 +1545,48 @@ impl YandexMusicClient {
                 .filter_map(|a| a.to_summary("300x300"))
                 .collect(),
         })
+    }
+
+    pub async fn artist_releases(&self, artist_id: &str) -> Result<Vec<AlbumSummary>, String> {
+        #[derive(Deserialize)]
+        struct Page {
+            albums: Vec<Album>,
+            pager: Option<Pager>,
+        }
+        #[derive(Deserialize)]
+        struct Pager {
+            total: usize,
+        }
+        if artist_id.is_empty() || !artist_id.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Некорректный номер артиста".into());
+        }
+        let mut releases = Vec::new();
+        let mut seen = HashSet::new();
+        let mut received = 0;
+        for page in 0.. {
+            let data: Page = self
+                .get_json(&format!(
+                    "/artists/{artist_id}/direct-albums?sortBy=year&page={page}&page-size=50"
+                ))
+                .await?;
+            received += data.albums.len();
+            let before = releases.len();
+            releases.extend(
+                data.albums
+                    .iter()
+                    .filter_map(Album::to_summary)
+                    .filter(|a| seen.insert(a.id.clone())),
+            );
+            if data.albums.is_empty()
+                || releases.len() == before
+                || data
+                    .pager
+                    .map_or(data.albums.len() < 50, |p| received >= p.total)
+            {
+                break;
+            }
+        }
+        Ok(releases)
     }
 
     pub async fn album_with_tracks(&self, album_id: &str) -> Result<AlbumPageData, String> {
@@ -1509,6 +1610,8 @@ impl YandexMusicClient {
             id,
             title,
             artists,
+            credits: credits(&album.artists),
+            labels: label_names(album.labels.as_deref().unwrap_or_default()),
             artist_id,
             cover_url,
             year: album.year,
@@ -1526,9 +1629,12 @@ impl YandexMusicClient {
 
         let best = infos
             .into_iter()
-            .filter(|i| i.codec.eq_ignore_ascii_case("mp3"))
+            .filter(|i| i.codec.eq_ignore_ascii_case("mp3") && i.preview != Some(true))
             .max_by_key(|i| i.bitrate_in_kbps)
-            .ok_or_else(|| "Не найден MP3-поток для этого трека".to_string())?;
+            .ok_or_else(|| {
+                "Полный MP3-поток для этого трека недоступен. Проверьте подписку и доступ к Музыке."
+                    .to_string()
+            })?;
 
         let xml = self
             .http
@@ -1537,19 +1643,19 @@ impl YandexMusicClient {
             .header("X-Yandex-Music-Client", CLIENT_HEADER)
             .send()
             .await
-            .map_err(|e| format!("Ошибка получения download-info XML: {e}"))?
+            .map_err(|_| "Не удалось получить данные потока")?
+            .error_for_status()
+            .map_err(|_| "Яндекс не предоставил данные потока")?
             .text()
             .await
-            .map_err(|e| format!("Ошибка чтения XML: {e}"))?;
+            .map_err(|_| "Не удалось прочитать данные потока")?;
 
-        let host = extract_xml_tag(&xml, "host")
-            .ok_or_else(|| "В XML отсутствует <host>".to_string())?;
-        let path = extract_xml_tag(&xml, "path")
-            .ok_or_else(|| "В XML отсутствует <path>".to_string())?;
-        let ts = extract_xml_tag(&xml, "ts")
-            .ok_or_else(|| "В XML отсутствует <ts>".to_string())?;
-        let s = extract_xml_tag(&xml, "s")
-            .ok_or_else(|| "В XML отсутствует <s>".to_string())?;
+        let host =
+            extract_xml_tag(&xml, "host").ok_or_else(|| "В XML отсутствует <host>".to_string())?;
+        let path =
+            extract_xml_tag(&xml, "path").ok_or_else(|| "В XML отсутствует <path>".to_string())?;
+        let ts = extract_xml_tag(&xml, "ts").ok_or_else(|| "В XML отсутствует <ts>".to_string())?;
+        let s = extract_xml_tag(&xml, "s").ok_or_else(|| "В XML отсутствует <s>".to_string())?;
 
         let path_trimmed = path.strip_prefix('/').unwrap_or(&path);
         let sign_input = format!("{SIGN_SALT}{path_trimmed}{s}");
@@ -1608,9 +1714,7 @@ impl YandexMusicClient {
             let bytes = self.download_bytes(&info.download_url).await?;
             let text = String::from_utf8_lossy(&bytes);
             let (synced, word_synced, lines) = parse_lrc(&text);
-            let major = info
-                .major
-                .and_then(|m| m.pretty_name.or(m.name));
+            let major = info.major.and_then(|m| m.pretty_name.or(m.name));
 
             return Ok(TrackLyricsData {
                 track_id: track_id.to_string(),
@@ -1752,7 +1856,9 @@ impl YandexMusicClient {
             if let Some(cand) = pick_best_lrclib_hit(hits, duration_secs) {
                 let replace = match &best {
                     None => true,
-                    Some(cur) => lrclib_score(&cand, duration_secs) > lrclib_score(cur, duration_secs),
+                    Some(cur) => {
+                        lrclib_score(&cand, duration_secs) > lrclib_score(cur, duration_secs)
+                    }
                 };
                 if replace {
                     best = Some(cand);
@@ -1790,7 +1896,10 @@ impl YandexMusicClient {
             .http
             .get(url)
             .timeout(std::time::Duration::from_secs(4))
-            .header("User-Agent", "YamRust/0.3.2 (https://github.com/anderryy/YamRust)")
+            .header(
+                "User-Agent",
+                "YamRust/0.3.2 (https://github.com/anderryy/YamRust)",
+            )
             .send()
             .await
             .ok()?;
@@ -1805,7 +1914,10 @@ impl YandexMusicClient {
             .http
             .get(url)
             .timeout(std::time::Duration::from_secs(4))
-            .header("User-Agent", "YamRust/0.3.2 (https://github.com/anderryy/YamRust)")
+            .header(
+                "User-Agent",
+                "YamRust/0.3.2 (https://github.com/anderryy/YamRust)",
+            )
             .send()
             .await
         else {
@@ -1818,20 +1930,27 @@ impl YandexMusicClient {
     }
 
     pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
-        let resp = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| format!("Ошибка загрузки файла: {e}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            return Err(format!("HTTP {status} при загрузке {url}"));
+        for attempt in 0..2 {
+            if attempt != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(170)).await;
+            }
+            let Ok(resp) = self.http.get(url).send().await else {
+                continue;
+            };
+            let status = resp.status();
+            if status.is_server_error() || status == reqwest::StatusCode::REQUEST_TIMEOUT {
+                continue;
+            }
+            if !status.is_success() {
+                return Err(format!("Яндекс не выдал файл (HTTP {status})"));
+            }
+            if let Ok(bytes) = resp.bytes().await {
+                if !bytes.is_empty() {
+                    return Ok(bytes.to_vec());
+                }
+            }
         }
-        resp.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("Ошибка чтения байтов: {e}"))
+        Err("Соединение прервалось. Повторите загрузку.".into())
     }
 }
 
@@ -2154,8 +2273,8 @@ fn parse_lrclib_lyricsfile(raw: &str) -> Vec<LyricsLine> {
 
 fn generate_lyrics_sign(track_id: &str, timestamp: u64) -> String {
     type HmacSha256 = Hmac<Sha256>;
-    let mut mac = HmacSha256::new_from_slice(LYRICS_SIGN_KEY)
-        .expect("HMAC accepts key of any size");
+    let mut mac =
+        HmacSha256::new_from_slice(LYRICS_SIGN_KEY).expect("HMAC accepts key of any size");
     let msg = format!("{track_id}{timestamp}");
     mac.update(msg.as_bytes());
     let digest = mac.finalize().into_bytes();
@@ -2355,7 +2474,25 @@ mod tests {
     fn test_format_http_api_error() {
         let body = r#"{"invocationInfo":{"req-id":"123"},"error":{"name":"validate","message":"Parameters requirements are not met"}}"#;
         let msg = format_http_api_error(reqwest::StatusCode::BAD_REQUEST, body);
-        assert_eq!(msg, "HTTP 400 Bad Request (validate): Parameters requirements are not met");
+        assert_eq!(
+            msg,
+            "HTTP 400 Bad Request (validate): Parameters requirements are not met"
+        );
+    }
+
+    #[test]
+    fn credits_and_labels_keep_original_names() {
+        let t: Track = serde_json::from_value(serde_json::json!({"id":8,"title":"Mix","artists":[{"name":"A, B","id":9},{"name":"C","id":"17"}]})).unwrap();
+        let view = t.to_view();
+        assert_eq!(view.credits[0].name, "A, B");
+        assert_eq!(view.credits[1].id.as_deref(), Some("17"));
+        assert_eq!(
+            label_names(&[
+                serde_json::json!("First"),
+                serde_json::json!({"name":"Second"})
+            ]),
+            ["First", "Second"]
+        );
     }
 
     #[test]
@@ -2368,7 +2505,10 @@ mod tests {
             "similarArtists": [{"id": 99, "name": "Peer"}]
         }"#;
         let parsed: ArtistBriefInfo = serde_json::from_str(json).expect("valid brief info");
-        assert_eq!(parsed.artist.as_ref().and_then(|a| a.likes_count), Some(2190));
+        assert_eq!(
+            parsed.artist.as_ref().and_then(|a| a.likes_count),
+            Some(2190)
+        );
         let alb = parsed.albums[0].to_summary().expect("album summary");
         assert_eq!(alb.id, "77");
         assert!(alb.explicit);
@@ -2395,9 +2535,13 @@ mod tests {
         assert_eq!(parsed.albums.len(), 1);
         assert_eq!(parsed.playlists[0].owner_uid, Some(999));
 
-        let st_json = r#"[{"station":{"id":{"type":"genre","tag":"rap"},"name":"Рэп","idForFrom":"genre"}}]"#;
+        let st_json =
+            r#"[{"station":{"id":{"type":"genre","tag":"rap"},"name":"Рэп","idForFrom":"genre"}}]"#;
         let sts: Vec<RotorStationEntry> = serde_json::from_str(st_json).expect("valid station");
-        assert_eq!(sts[0].station.as_ref().map(|s| s.name.as_str()), Some("Рэп"));
+        assert_eq!(
+            sts[0].station.as_ref().map(|s| s.name.as_str()),
+            Some("Рэп")
+        );
     }
 
     #[test]
@@ -2406,7 +2550,8 @@ mod tests {
         assert_eq!(sign.len(), 44);
         assert!(sign.ends_with('='));
 
-        let sample_lrc = "[ar:Artist]\n[ti:Song]\n[00:12.50][00:45.00]Припев\n[00:20.10]Куплет\n[00:50.00]\n";
+        let sample_lrc =
+            "[ar:Artist]\n[ti:Song]\n[00:12.50][00:45.00]Припев\n[00:20.10]Куплет\n[00:50.00]\n";
         let (synced, word_synced, lines) = parse_lrc(sample_lrc);
         assert!(synced);
         assert!(!word_synced);
@@ -2476,6 +2621,11 @@ lines:
             "albums": [{"id": 2, "title": "Alb"}]
         }"#;
         let t: Track = serde_json::from_str(json).expect("track with cutoutCover");
-        assert!(t.to_view().artist_cover.as_deref().unwrap_or("").contains("cut/400x400"));
+        assert!(t
+            .to_view()
+            .artist_cover
+            .as_deref()
+            .unwrap_or("")
+            .contains("cut/400x400"));
     }
 }

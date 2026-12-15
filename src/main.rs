@@ -3,6 +3,7 @@
 mod api;
 mod config;
 mod discord;
+mod oauth;
 mod player;
 mod smtc;
 mod taskbar;
@@ -18,23 +19,20 @@ use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use taskbar::{TaskbarAction, TaskbarController};
-use tray::{TrayAction, TrayController};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 #[cfg(target_os = "windows")]
 use tao::platform::windows::WindowExtWindows;
-use tao::window::{Icon, Window, WindowBuilder, WindowId};
+use tao::window::{Icon, Window, WindowBuilder};
+use taskbar::{TaskbarAction, TaskbarController};
+use tray::{TrayAction, TrayController};
 use wry::http::{header::CONTENT_TYPE, Response};
-use wry::{WebContext, WebView, WebViewBuilder};
+use wry::{WebContext, WebViewBuilder};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const GITHUB_WEB_BASE: &str = "https://github.com/anderryy/yamrust";
-const GITHUB_RELEASES_URL: &str =
-    "https://api.github.com/repos/anderryy/yamrust/releases/latest";
-const OAUTH_URL: &str =
-    "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d";
+const GITHUB_RELEASES_URL: &str = "https://api.github.com/repos/anderryy/yamrust/releases/latest";
 
 /// Maps a relative UI or asset key to its expected path under `base`.
 fn disk_path_for_rel(base: &std::path::Path, rel: &str) -> Option<std::path::PathBuf> {
@@ -99,22 +97,25 @@ enum RepeatMode {
     One,
 }
 
-#[derive(Debug)]
 enum AppEvent {
     PushUi(String),
-    OAuthTokenCaptured(String),
+    AccountVerified(Arc<YandexMusicClient>, String, api::AccountInfo),
+    RadioPage(String, String, String, Vec<TrackView>),
+    BrowserLogin(
+        Arc<std::sync::atomic::AtomicBool>,
+        Result<String, &'static str>,
+    ),
     TrackAudioReady(u64, String, Vec<u8>),
     TrackLoadFailed(u64, String),
     PrefetchAudioReady(String, Vec<u8>),
     PrefetchDone(String),
-    OpenOAuthWindow,
     WinDrag,
     WinMinimize,
     WinToggleMaximize,
     WinClose,
     AutoNextTrack,
     StartPlaylistQueue(Vec<TrackView>),
-    StartCustomWave(String, Vec<TrackView>),
+    StartCustomWave(String, String, Vec<TrackView>),
     RollbackTrackLike(String, bool),
     RollbackArtistLike(String, bool),
     RollbackAlbumLike(String, bool),
@@ -136,8 +137,13 @@ enum AppEvent {
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum IpcCommand {
     Init,
+    #[serde(rename = "open_oauth", alias = "open_o_auth")]
     OpenOAuth,
-    LoginToken { token: String },
+    #[serde(rename = "cancel_oauth")]
+    CancelOAuth,
+    LoginToken {
+        token: String,
+    },
     Logout,
     LoadPlaylist {
         kind: u64,
@@ -149,28 +155,65 @@ enum IpcCommand {
         #[serde(default)]
         owner_uid: Option<u64>,
     },
-    LoadArtist { artist_id: String },
-    LoadAlbum { album_id: String },
+    LoadArtist {
+        artist_id: String,
+    },
+    LoadReleases {
+        artist_id: String,
+    },
+    Scope,
+    LoadAlbum {
+        album_id: String,
+    },
     LoadHome,
-    PlayArtistWave { artist_id: String },
-    PlayTrackWave { track_id: String },
-    PlayStation { station_id: String },
-    ToggleLikeArtist { artist_id: String },
-    ToggleLikeAlbum { album_id: String },
-    CreatePlaylist { title: String },
-    DeletePlaylist { kind: u64 },
-    RenamePlaylist { kind: u64, title: String },
+    PlayArtistWave {
+        artist_id: String,
+    },
+    PlayTrackWave {
+        track_id: String,
+    },
+    PlayStation {
+        station_id: String,
+    },
+    ToggleLikeArtist {
+        artist_id: String,
+    },
+    ToggleLikeAlbum {
+        album_id: String,
+    },
+    CreatePlaylist {
+        title: String,
+    },
+    DeletePlaylist {
+        kind: u64,
+    },
+    RenamePlaylist {
+        kind: u64,
+        title: String,
+    },
     AddTrackToPlaylist {
         kind: u64,
         track_id: String,
         #[serde(default)]
         album_id: Option<String>,
     },
-    RemoveTrackFromPlaylist { kind: u64, index: usize },
-    QueueInsertNext { track: TrackView },
-    QueueAppend { track: TrackView },
-    QueueRemove { index: usize },
-    QueueMove { from: usize, to: usize },
+    RemoveTrackFromPlaylist {
+        kind: u64,
+        index: usize,
+    },
+    QueueInsertNext {
+        track: TrackView,
+    },
+    QueueAppend {
+        track: TrackView,
+    },
+    QueueRemove {
+        index: usize,
+    },
+    QueueMove {
+        from: usize,
+        to: usize,
+    },
     QueueClearUpcoming,
     UpdateSettings {
         #[serde(default)]
@@ -190,21 +233,28 @@ enum IpcCommand {
         #[serde(default)]
         autostart: Option<bool>,
     },
-    SetSleepTimer { mode: String },
-    LoadWave { append: bool },
-    SetWaveMood { mood: String },
+    SetSleepTimer {
+        mode: String,
+    },
+    LoadWave {
+        append: bool,
+    },
     SetWaveSettings {
         mood_energy: String,
         diversity: String,
         language: String,
     },
-    Search { query: String },
+    Search {
+        query: String,
+    },
     PlayQueue {
         tracks: Vec<TrackView>,
         index: usize,
         source: String,
     },
-    PlayQueueIndex { index: usize },
+    PlayQueueIndex {
+        index: usize,
+    },
     LoadLyrics {
         track_id: String,
         #[serde(default)]
@@ -222,15 +272,23 @@ enum IpcCommand {
     PrevTrack,
     ToggleShuffle,
     CycleRepeat,
-    Seek { secs: f32 },
-    SetVolume { vol: f32 },
-    ToggleLike { track_id: String },
+    Seek {
+        secs: f32,
+    },
+    SetVolume {
+        vol: f32,
+    },
+    ToggleLike {
+        track_id: String,
+    },
     WaveDislike,
     WinDrag,
     WinMinimize,
     WinToggleMaximize,
     WinClose,
-    OpenExternalUrl { url: String },
+    OpenExternalUrl {
+        url: String,
+    },
     CheckUpdates {
         #[serde(default)]
         silent: bool,
@@ -337,6 +395,14 @@ enum UiOutEvent<'a> {
     Stations {
         stations: Vec<api::RotorStationSummary>,
     },
+    Scope {
+        samples: Vec<i16>,
+    },
+    Releases {
+        artist_id: &'a str,
+        albums: Vec<api::AlbumSummary>,
+        error: Option<String>,
+    },
     WaveTracks {
         batch_id: &'a str,
         tracks: Vec<TrackView>,
@@ -407,6 +473,7 @@ struct AppState {
     proxy: EventLoopProxy<AppEvent>,
     config: AppConfig,
     client: Option<Arc<YandexMusicClient>>,
+    browser_login: Option<Arc<std::sync::atomic::AtomicBool>>,
     account: Option<api::AccountInfo>,
     player: Option<AudioPlayer>,
     player_error: Option<String>,
@@ -419,6 +486,8 @@ struct AppState {
     queue_source: String,
     wave_batch_id: String,
     loading_track_id: Option<String>,
+    pending_seek: Option<f32>,
+    waiting_for_radio: bool,
     play_generation: u64,
     audio_cache: VecDeque<(String, Vec<u8>)>,
     prefetching_ids: HashSet<String>,
@@ -495,9 +564,7 @@ impl AppState {
             SleepTimerMode::Off => ("off", None),
             SleepTimerMode::EndOfTrack => ("end_of_track", None),
             SleepTimerMode::Until(deadline) => {
-                let rem = deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_secs();
+                let rem = deadline.saturating_duration_since(Instant::now()).as_secs();
                 ("timer", Some(rem))
             }
         }
@@ -513,11 +580,7 @@ impl AppState {
 
     fn sync_presence(&self, metadata_changed: bool) {
         let current = self.queue_index.and_then(|i| self.queue.get(i).cloned());
-        let audio = self
-            .player
-            .as_ref()
-            .map(|p| p.state())
-            .unwrap_or_default();
+        let audio = self.player.as_ref().map(|p| p.state()).unwrap_or_default();
         let is_playing = audio.is_loaded && !audio.is_paused;
         let is_liked = current
             .as_ref()
@@ -660,9 +723,26 @@ impl AppState {
                 self.spawn_update_check(true);
             }
             IpcCommand::OpenOAuth => {
-                let _ = self.proxy.send_event(AppEvent::OpenOAuthWindow);
+                if self.browser_login.is_some() {
+                    return;
+                }
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                self.browser_login = Some(cancel.clone());
+                let proxy = self.proxy.clone();
+                let flag = cancel.clone();
+                self.rt.spawn(async move {
+                    let result = match tokio::task::spawn_blocking(move || oauth::wait(&flag)).await
+                    {
+                        Ok(Ok((code, verifier))) => oauth::exchange(code, verifier).await,
+                        Ok(Err(message)) => Err(message),
+                        Err(_) => Err("Не удалось запустить вход."),
+                    };
+                    let _ = proxy.send_event(AppEvent::BrowserLogin(cancel, result));
+                });
             }
+            IpcCommand::CancelOAuth => self.cancel_browser_login(),
             IpcCommand::LoginToken { token } => {
+                self.cancel_browser_login();
                 let extracted = extract_token(&token);
                 if extracted.is_empty() {
                     self.emit(&UiOutEvent::LoginError {
@@ -673,6 +753,10 @@ impl AppState {
                 self.login_with_token(&extracted);
             }
             IpcCommand::Logout => {
+                self.cancel_browser_login();
+                self.queue_source.clear();
+                self.wave_batch_id.clear();
+                self.pending_seek = None;
                 if let Some(ref p) = self.player {
                     p.stop();
                 }
@@ -760,51 +844,6 @@ impl AppState {
                 };
                 self.fetch_wave(append, queue_tail);
             }
-            IpcCommand::SetWaveMood { mood } => {
-                let Some(client) = self.client.clone() else {
-                    return;
-                };
-                let (mood_energy, diversity) = match mood.as_str() {
-                    "active" => ("active", "default"),
-                    "calm" => ("calm", "default"),
-                    "sad" => ("sad", "default"),
-                    "discover" => ("all", "discover"),
-                    _ => ("all", "default"),
-                };
-                let proxy = self.proxy.clone();
-                self.rt.spawn(async move {
-                    if let Err(e) = client.set_wave_settings(mood_energy, diversity, "any").await {
-                        let msg = format!("Настройка волны: {e}");
-                        if let Ok(json) =
-                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                        {
-                            let _ = proxy.send_event(AppEvent::PushUi(json));
-                        }
-                        return;
-                    }
-                    match client.wave_tracks(None).await {
-                        Ok((batch_id, tracks)) => {
-                            let views: Vec<TrackView> =
-                                tracks.iter().map(api::Track::to_view).collect();
-                            if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
-                                batch_id: &batch_id,
-                                tracks: views,
-                                append: false,
-                            }) {
-                                let _ = proxy.send_event(AppEvent::PushUi(json));
-                            }
-                        }
-                        Err(e) => {
-                            let msg = format!("Моя волна: {e}");
-                            if let Ok(json) =
-                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                            {
-                                let _ = proxy.send_event(AppEvent::PushUi(json));
-                            }
-                        }
-                    }
-                });
-            }
             IpcCommand::SetWaveSettings {
                 mood_energy,
                 diversity,
@@ -831,12 +870,18 @@ impl AppState {
                         Ok((batch_id, tracks)) => {
                             let views: Vec<TrackView> =
                                 tracks.iter().map(api::Track::to_view).collect();
-                            if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
-                                batch_id: &batch_id,
-                                tracks: views,
-                                append: false,
-                            }) {
-                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            if views.is_empty() {
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::Error {
+                                    message: "Моя волна: нет треков для выбранного настроения.",
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                            } else {
+                                let _ = proxy.send_event(AppEvent::StartCustomWave(
+                                    "wave".into(),
+                                    batch_id,
+                                    views,
+                                ));
                             }
                         }
                         Err(e) => {
@@ -980,7 +1025,26 @@ impl AppState {
                     repeat: self.repeat,
                 });
             }
+            IpcCommand::Scope => {
+                let samples = self
+                    .player
+                    .as_ref()
+                    .map(AudioPlayer::scope)
+                    .unwrap_or_default();
+                self.emit(&UiOutEvent::Scope { samples });
+            }
             IpcCommand::Seek { secs } => {
+                if !secs.is_finite() {
+                    return;
+                }
+                let Some(track) = self.queue_index.and_then(|i| self.queue.get(i)) else {
+                    return;
+                };
+                let secs = secs.clamp(0.0, (track.duration_secs - 0.01).max(0.0));
+                if self.loading_track_id.is_some() {
+                    self.pending_seek = Some(secs);
+                    return;
+                }
                 if let Some(ref p) = self.player {
                     p.seek(secs);
                     let st = p.state();
@@ -1030,6 +1094,25 @@ impl AppState {
                     self.fetch_wave(false, None);
                 }
             }
+            IpcCommand::LoadReleases { artist_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    let (albums, error) = match client.artist_releases(&artist_id).await {
+                        Ok(albums) => (albums, None),
+                        Err(error) => (Vec::new(), Some(error)),
+                    };
+                    if let Ok(json) = serde_json::to_string(&UiOutEvent::Releases {
+                        artist_id: &artist_id,
+                        albums,
+                        error,
+                    }) {
+                        let _ = proxy.send_event(AppEvent::PushUi(json));
+                    }
+                });
+            }
             IpcCommand::LoadArtist { artist_id } => {
                 let Some(client) = self.client.clone() else {
                     return;
@@ -1039,10 +1122,9 @@ impl AppState {
                 self.rt.spawn(async move {
                     match client.artist_page(&artist_id).await {
                         Ok(artist) => {
-                            if let Ok(json) = serde_json::to_string(&UiOutEvent::ArtistPage {
-                                artist,
-                                liked,
-                            }) {
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::ArtistPage { artist, liked })
+                            {
                                 let _ = proxy.send_event(AppEvent::PushUi(json));
                             }
                         }
@@ -1089,12 +1171,19 @@ impl AppState {
                 };
                 let proxy = self.proxy.clone();
                 self.rt.spawn(async move {
-                    match client.station_tracks(&format!("artist:{artist_id}"), None).await {
-                        Ok((_batch_id, tracks)) => {
+                    match client
+                        .station_tracks(&format!("artist:{artist_id}"), None)
+                        .await
+                    {
+                        Ok((batch_id, tracks)) => {
                             let views: Vec<TrackView> =
                                 tracks.iter().map(api::Track::to_view).collect();
                             if !views.is_empty() {
-                                let _ = proxy.send_event(AppEvent::StartCustomWave("artist".to_string(), views));
+                                let _ = proxy.send_event(AppEvent::StartCustomWave(
+                                    format!("artist:{artist_id}"),
+                                    batch_id,
+                                    views,
+                                ));
                             }
                         }
                         Err(e) => {
@@ -1120,14 +1209,9 @@ impl AppState {
                             let views: Vec<TrackView> =
                                 tracks.iter().map(api::Track::to_view).collect();
                             if !views.is_empty() {
-                                if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
-                                    batch_id: &batch_id,
-                                    tracks: views.clone(),
-                                    append: false,
-                                }) {
-                                    let _ = proxy.send_event(AppEvent::PushUi(json));
-                                }
-                                let _ = proxy.send_event(AppEvent::StartCustomWave(station, views));
+                                let _ = proxy.send_event(AppEvent::StartCustomWave(
+                                    station, batch_id, views,
+                                ));
                             }
                         }
                         Err(e) => {
@@ -1152,15 +1236,9 @@ impl AppState {
                             let views: Vec<TrackView> =
                                 tracks.iter().map(api::Track::to_view).collect();
                             if !views.is_empty() {
-                                if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
-                                    batch_id: &batch_id,
-                                    tracks: views.clone(),
-                                    append: false,
-                                }) {
-                                    let _ = proxy.send_event(AppEvent::PushUi(json));
-                                }
                                 let _ = proxy.send_event(AppEvent::StartCustomWave(
                                     format!("station:{station_id}"),
+                                    batch_id,
                                     views,
                                 ));
                             }
@@ -1200,7 +1278,8 @@ impl AppState {
                         client.like_artist(acc.uid, &artist_id).await
                     };
                     if let Err(e) = res {
-                        let _ = proxy.send_event(AppEvent::RollbackArtistLike(artist_id, currently_liked));
+                        let _ = proxy
+                            .send_event(AppEvent::RollbackArtistLike(artist_id, currently_liked));
                         let msg = format!("Подписка на артиста: {e}");
                         if let Ok(json) =
                             serde_json::to_string(&UiOutEvent::Error { message: &msg })
@@ -1209,7 +1288,8 @@ impl AppState {
                         }
                     } else {
                         let artists = client.liked_artists(acc.uid).await;
-                        if let Ok(json) = serde_json::to_string(&UiOutEvent::LikedArtists { artists })
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::LikedArtists { artists })
                         {
                             let _ = proxy.send_event(AppEvent::PushUi(json));
                         }
@@ -1240,7 +1320,8 @@ impl AppState {
                         client.like_album(acc.uid, &album_id).await
                     };
                     if let Err(e) = res {
-                        let _ = proxy.send_event(AppEvent::RollbackAlbumLike(album_id, currently_liked));
+                        let _ = proxy
+                            .send_event(AppEvent::RollbackAlbumLike(album_id, currently_liked));
                         let msg = format!("Альбом: {e}");
                         if let Ok(json) =
                             serde_json::to_string(&UiOutEvent::Error { message: &msg })
@@ -1613,7 +1694,9 @@ impl AppState {
                     other => {
                         if let Ok(mins) = other.parse::<u64>() {
                             let clamped = mins.clamp(1, 240);
-                            SleepTimerMode::Until(Instant::now() + Duration::from_secs(clamped * 60))
+                            SleepTimerMode::Until(
+                                Instant::now() + Duration::from_secs(clamped * 60),
+                            )
                         } else {
                             SleepTimerMode::Off
                         }
@@ -1748,11 +1831,21 @@ impl AppState {
                             let _ = proxy.send_event(AppEvent::WinClose);
                         }
                         Err(e) => {
-                            emit_prog("error", 0, Some(&format!("Не удалось запустить установщик: {e}")));
+                            emit_prog(
+                                "error",
+                                0,
+                                Some(&format!("Не удалось запустить установщик: {e}")),
+                            );
                         }
                     }
                 });
             }
+        }
+    }
+
+    fn cancel_browser_login(&mut self) {
+        if let Some(flag) = self.browser_login.take() {
+            flag.store(true, std::sync::atomic::Ordering::Release);
         }
     }
 
@@ -1764,19 +1857,17 @@ impl AppState {
             return;
         };
         let client = Arc::new(c);
-        self.client = Some(Arc::clone(&client));
-        self.config.token = Some(token.to_string());
-        save_config(&self.config);
+        let verified_token = token.to_owned();
 
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
             match client.account_status().await {
                 Ok(info) => {
-                    if let Ok(json) =
-                        serde_json::to_string(&UiOutEvent::LoggedIn { account: &info })
-                    {
-                        let _ = proxy.send_event(AppEvent::PushUi(json));
-                    }
+                    let _ = proxy.send_event(AppEvent::AccountVerified(
+                        client.clone(),
+                        verified_token,
+                        info.clone(),
+                    ));
                     // Load likes, playlists, artists, albums, My Wave, stations, and trends concurrently
                     let uid = info.uid;
                     spawn_collection_refresh(Arc::clone(&client), proxy.clone(), uid, true);
@@ -1811,7 +1902,8 @@ impl AppState {
                     let p5 = proxy.clone();
                     tokio::spawn(async move {
                         let stations = c5.rotor_stations().await;
-                        if let Ok(json) = serde_json::to_string(&UiOutEvent::Stations { stations }) {
+                        if let Ok(json) = serde_json::to_string(&UiOutEvent::Stations { stations })
+                        {
                             let _ = p5.send_event(AppEvent::PushUi(json));
                         }
                     });
@@ -1867,7 +1959,14 @@ impl AppState {
                 .timeout(Duration::from_secs(12))
                 .build()
             else {
-                emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
+                emit_update(
+                    "error",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("Не удалось создать HTTP-клиент"),
+                );
                 return;
             };
             let Ok(no_redir) = reqwest::Client::builder()
@@ -1876,7 +1975,14 @@ impl AppState {
                 .timeout(Duration::from_secs(12))
                 .build()
             else {
-                emit_update("error", None, None, None, None, Some("Не удалось создать HTTP-клиент"));
+                emit_update(
+                    "error",
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some("Не удалось создать HTTP-клиент"),
+                );
                 return;
             };
 
@@ -1942,7 +2048,10 @@ impl AppState {
                             None,
                             None,
                             None,
-                            Some(&format!("Не удалось проверить обновления (HTTP {})", resp.status())),
+                            Some(&format!(
+                                "Не удалось проверить обновления (HTTP {})",
+                                resp.status()
+                            )),
                         );
                         return;
                     }
@@ -2065,27 +2174,30 @@ impl AppState {
         };
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
-            let res = if station_id == "user:onyourwave" {
-                client.wave_tracks(queue_tail.as_deref()).await
-            } else {
-                client.station_tracks(&station_id, queue_tail.as_deref()).await
-            };
+            let res = client
+                .station_tracks(&station_id, queue_tail.as_deref())
+                .await;
             match res {
                 Ok((batch_id, tracks)) => {
                     let views: Vec<TrackView> = tracks.iter().map(api::Track::to_view).collect();
-                    if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                    if append {
+                        let _ = proxy.send_event(AppEvent::RadioPage(
+                            station_id,
+                            queue_tail.unwrap_or_default(),
+                            batch_id,
+                            views,
+                        ));
+                    } else if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
                         batch_id: &batch_id,
                         tracks: views,
-                        append,
+                        append: false,
                     }) {
                         let _ = proxy.send_event(AppEvent::PushUi(json));
                     }
                 }
                 Err(e) => {
                     let msg = format!("Моя волна: {e}");
-                    if let Ok(json) =
-                        serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                    {
+                    if let Ok(json) = serde_json::to_string(&UiOutEvent::Error { message: &msg }) {
                         let _ = proxy.send_event(AppEvent::PushUi(json));
                     }
                 }
@@ -2094,6 +2206,7 @@ impl AppState {
     }
 
     fn start_current_track(&mut self) {
+        self.waiting_for_radio = false;
         let Some(idx) = self.queue_index else {
             return;
         };
@@ -2105,12 +2218,11 @@ impl AppState {
         };
 
         let tid = track.id.clone();
+        self.pending_seek = None;
         self.play_generation += 1;
         let gen = self.play_generation;
 
-        if (self.queue_source == "wave" || self.queue_source.starts_with("track:"))
-            && !self.wave_batch_id.is_empty()
-        {
+        if self.queue_source == "wave" && !self.wave_batch_id.is_empty() {
             let c = Arc::clone(&client);
             let bid = self.wave_batch_id.clone();
             let track_id_fb = tid.clone();
@@ -2119,13 +2231,14 @@ impl AppState {
                     .wave_feedback(&bid, "trackStarted", Some(&track_id_fb), None)
                     .await;
             });
-            if idx + 2 >= self.queue.len() {
-                let tail = self.queue.last().map(|t| t.id.clone());
-                if self.queue_source == "wave" {
-                    self.fetch_wave(true, tail);
-                } else {
-                    self.fetch_station_wave(self.queue_source.clone(), true, tail);
-                }
+        }
+        if idx + 2 >= self.queue.len() {
+            if let Some(station) = radio_station(&self.queue_source) {
+                self.fetch_station_wave(
+                    station.to_owned(),
+                    true,
+                    self.queue.last().map(|t| t.id.clone()),
+                );
             }
         }
 
@@ -2247,14 +2360,26 @@ impl AppState {
             self.start_current_track();
             return;
         }
-        let next = if self.shuffle && self.queue.len() > 1 {
+        let next = if self.shuffle
+            && self.queue.len() > 1
+            && radio_station(&self.queue_source).is_none()
+        {
             self.next_rand_index(self.queue.len(), self.queue_index)
         } else {
             match self.queue_index {
                 Some(i) if i + 1 < self.queue.len() => i + 1,
                 _ => {
-                    if auto_advance && self.repeat == RepeatMode::Off && self.queue_source != "wave"
-                    {
+                    if let Some(station) = radio_station(&self.queue_source) {
+                        // Never wrap a radio stream back to the first buffered track.
+                        self.waiting_for_radio = true;
+                        self.fetch_station_wave(
+                            station.to_owned(),
+                            true,
+                            self.queue.last().map(|t| t.id.clone()),
+                        );
+                        return;
+                    }
+                    if auto_advance && self.repeat == RepeatMode::Off {
                         return;
                     }
                     0
@@ -2275,6 +2400,14 @@ impl AppState {
         };
         self.queue_index = Some(prev);
         self.start_current_track();
+    }
+}
+
+fn radio_station(source: &str) -> Option<&str> {
+    match source {
+        "wave" => Some("user:onyourwave"),
+        s if s.starts_with("track:") || s.starts_with("artist:") => Some(s),
+        s => s.strip_prefix("station:"),
     }
 }
 
@@ -2396,7 +2529,11 @@ fn mime_for_asset(rel: &str) -> &'static str {
 
 fn serve_ui_asset(path: &str) -> Response<Cow<'static, [u8]>> {
     let clean = path.trim_start_matches('/');
-    let rel = if clean.is_empty() { "index.html" } else { clean };
+    let rel = if clean.is_empty() {
+        "index.html"
+    } else {
+        clean
+    };
 
     if rel != "assets/icon_64.rgba" {
         if let Some(bytes) = read_disk_asset(rel) {
@@ -2537,95 +2674,20 @@ fn spawn_collection_refresh(
 }
 
 #[cfg(target_os = "windows")]
-fn open_url_in_system_browser(url: &str) {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+fn open_url_in_system_browser(url: &str) -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    // ShellExecute opens the registered browser without cmd.exe parsing query parameters.
+    unsafe { ShellExecuteW(None, None, PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL).0 > 32 }
 }
 
 #[cfg(not(target_os = "windows"))]
-fn open_url_in_system_browser(url: &str) {
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-}
-
-fn build_oauth_webview(
-    win: &Window,
-    web_context: &mut WebContext,
-    proxy: &EventLoopProxy<AppEvent>,
-) -> Result<WebView, String> {
-    let nav_proxy = proxy.clone();
-    let ipc_proxy = proxy.clone();
-
-    let init_script = r#"
-        (function() {
-            function scan() {
-                var raw = location.href + '&' + location.hash;
-                var m = raw.match(/access_token=([^&\s#]+)/);
-                if (m && m[1] && window.ipc) {
-                    window.ipc.postMessage(m[1]);
-                }
-            }
-            scan();
-            window.addEventListener('hashchange', scan);
-            setInterval(scan, 200);
-        })();
-    "#;
-
-    WebViewBuilder::with_web_context(web_context)
-        .with_url(OAUTH_URL)
-        .with_initialization_script(init_script)
-        .with_navigation_handler(move |url| {
-            if let Some(idx) = url.find("access_token=") {
-                let rest = &url[idx + "access_token=".len()..];
-                let end = rest.find('&').unwrap_or(rest.len());
-                let tok = rest[..end].to_string();
-                if !tok.is_empty() {
-                    let _ = nav_proxy.send_event(AppEvent::OAuthTokenCaptured(tok));
-                    return false;
-                }
-            }
-            true
-        })
-        .with_ipc_handler(move |req| {
-            let tok = req.body().trim().to_string();
-            if !tok.is_empty() {
-                let _ = ipc_proxy.send_event(AppEvent::OAuthTokenCaptured(tok));
-            }
-        })
-        .build(win)
-        .map_err(|e| format!("WebView авторизации: {e}"))
-}
-
-fn open_oauth_window(
-    event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
-    web_context: &mut WebContext,
-    proxy: EventLoopProxy<AppEvent>,
-) -> Result<(Window, WebView, WindowId), String> {
-    let win = WindowBuilder::new()
-        .with_title("Вход через Яндекс")
-        .with_window_icon(make_app_icon())
-        .with_inner_size(LogicalSize::new(480.0, 680.0))
-        .build(event_loop)
-        .map_err(|e| format!("Окно входа: {e}"))?;
-    apply_dark_titlebar(&win);
-    let id = win.id();
-
-    let webview = match build_oauth_webview(&win, web_context, &proxy) {
-        Ok(wv) => wv,
-        Err(_) => {
-            let oauth_dir = local_data_dir().join("webview-oauth");
-            let _ = std::fs::create_dir_all(&oauth_dir);
-            let mut isolated_ctx = WebContext::new(Some(oauth_dir));
-            build_oauth_webview(&win, &mut isolated_ctx, &proxy)?
-        }
-    };
-    win.set_visible(true);
-    win.set_focus();
-
-    Ok((win, webview, id))
+fn open_url_in_system_browser(url: &str) -> bool {
+    std::process::Command::new("xdg-open")
+        .arg(url)
+        .spawn()
+        .is_ok()
 }
 
 fn main() {
@@ -2679,6 +2741,7 @@ fn main() {
         proxy: proxy.clone(),
         config,
         client: None,
+        browser_login: None,
         account: None,
         player,
         player_error,
@@ -2691,6 +2754,8 @@ fn main() {
         queue_source: String::new(),
         wave_batch_id: String::new(),
         loading_track_id: None,
+        pending_seek: None,
+        waiting_for_radio: false,
         play_generation: 0,
         audio_cache: VecDeque::with_capacity(4),
         prefetching_ids: HashSet::new(),
@@ -2826,7 +2891,6 @@ fn main() {
         .build(&main_window)
         .expect("Failed to build WebView");
 
-    let mut oauth_win: Option<(Window, WebView, WindowId)> = None;
     let mut last_maximized = main_window.is_maximized();
     #[cfg(target_os = "windows")]
     let main_hwnd = main_window.hwnd() as isize;
@@ -2853,7 +2917,7 @@ fn main() {
     };
     let mut last_smtc_track_id: Option<String> = None;
 
-    event_loop.run(move |event, elwt, control_flow| {
+    event_loop.run(move |event, _elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
@@ -2886,23 +2950,14 @@ fn main() {
                     if minimize {
                         main_window.set_visible(false);
                     } else {
-                        if let Ok(st) = state.lock() {
+                        if let Ok(mut st) = state.lock() {
+                            st.cancel_browser_login();
                             if let Some(ref p) = st.player {
                                 p.stop();
                             }
                             st.discord.set_presence(None);
                         }
                         *control_flow = ControlFlow::Exit;
-                    }
-                } else if let Some((_, _, oid)) = &oauth_win {
-                    if *oid == window_id {
-                        oauth_win = None;
-                        if let Ok(json) =
-                            serde_json::to_string(&UiOutEvent::LoginError { message: "" })
-                        {
-                            let js = format!("window.__yamEvent && window.__yamEvent({json});");
-                            let _ = main_webview.evaluate_script(&js);
-                        }
                     }
                 }
             }
@@ -2913,43 +2968,13 @@ fn main() {
             } => {
                 if window_id == main_window_id {
                     *control_flow = ControlFlow::Exit;
-                } else if let Some((_, _, oid)) = &oauth_win {
-                    if *oid == window_id {
-                        oauth_win = None;
-                        if let Ok(json) =
-                            serde_json::to_string(&UiOutEvent::LoginError { message: "" })
-                        {
-                            let js = format!("window.__yamEvent && window.__yamEvent({json});");
-                            let _ = main_webview.evaluate_script(&js);
-                        }
-                    }
                 }
             }
             Event::UserEvent(app_ev) => match app_ev {
                 AppEvent::PushUi(json) => {
-                    // Intercept LoggedIn / WaveTracks to mirror state in Rust
+                    // Mirror collection and radio updates in the native playback queue.
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) {
-                        if val.get("type").and_then(|v| v.as_str()) == Some("logged_in") {
-                            if let Some(acc) = val.get("account") {
-                                if let (Some(uid), Some(name), Some(plus)) = (
-                                    acc.get("uid").and_then(|v| v.as_u64()),
-                                    acc.get("display_name").and_then(|v| v.as_str()),
-                                    acc.get("has_plus").and_then(|v| v.as_bool()),
-                                ) {
-                                    if let Ok(mut st) = state.lock() {
-                                        st.account = Some(api::AccountInfo {
-                                            uid,
-                                            display_name: name.to_string(),
-                                            has_plus: plus,
-                                            avatar_url: acc
-                                                .get("avatar_url")
-                                                .and_then(|v| v.as_str())
-                                                .map(str::to_string),
-                                        });
-                                    }
-                                }
-                            }
-                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_tracks") {
+                        if val.get("type").and_then(|v| v.as_str()) == Some("liked_tracks") {
                             if let Some(arr) = val.get("liked_ids").and_then(|v| v.as_array()) {
                                 if let Ok(mut st) = state.lock() {
                                     st.liked_ids = arr
@@ -2958,12 +2983,17 @@ fn main() {
                                         .collect();
                                 }
                             }
-                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_artists") {
+                        } else if val.get("type").and_then(|v| v.as_str()) == Some("liked_artists")
+                        {
                             if let Some(arr) = val.get("artists").and_then(|v| v.as_array()) {
                                 if let Ok(mut st) = state.lock() {
                                     st.liked_artist_ids = arr
                                         .iter()
-                                        .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                                        .filter_map(|v| {
+                                            v.get("id")
+                                                .and_then(|id| id.as_str())
+                                                .map(str::to_string)
+                                        })
                                         .collect();
                                 }
                             }
@@ -2972,33 +3002,19 @@ fn main() {
                                 if let Ok(mut st) = state.lock() {
                                     st.liked_album_ids = arr
                                         .iter()
-                                        .filter_map(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_string))
+                                        .filter_map(|v| {
+                                            v.get("id")
+                                                .and_then(|id| id.as_str())
+                                                .map(str::to_string)
+                                        })
                                         .collect();
                                 }
                             }
-                        } else if val.get("type").and_then(|v| v.as_str()) == Some("wave_tracks") {
-                            if let (Some(bid), Some(arr), Some(append)) = (
-                                val.get("batch_id").and_then(|v| v.as_str()),
-                                val.get("tracks").and_then(|v| v.as_array()),
-                                val.get("append").and_then(|v| v.as_bool()),
-                            ) {
-                                if let Ok(mut st) = state.lock() {
-                                    st.wave_batch_id = bid.to_string();
-                                    if st.queue_source == "wave"
-                                        || st.queue_source.starts_with("track:")
-                                    {
-                                        if let Ok(list) = serde_json::from_value::<Vec<TrackView>>(
-                                            serde_json::Value::Array(arr.clone()),
-                                        ) {
-                                            if append {
-                                                st.queue.extend(list);
-                                            } else {
-                                                st.queue = list;
-                                                st.queue_index = None;
-                                            }
-                                            st.emit_queue();
-                                        }
-                                    }
+                        } else if val["type"] == "wave_tracks" {
+                            if let Ok(mut st) = state.lock() {
+                                if radio_station(&st.queue_source).is_none() {
+                                    st.wave_batch_id =
+                                        val["batch_id"].as_str().unwrap_or_default().to_owned();
                                 }
                             }
                         }
@@ -3006,34 +3022,31 @@ fn main() {
                     let js = format!("window.__yamEvent && window.__yamEvent({json});");
                     let _ = main_webview.evaluate_script(&js);
                 }
-                AppEvent::OpenOAuthWindow => {
-                    if oauth_win.is_none() {
-                        match open_oauth_window(elwt, &mut web_context, proxy.clone()) {
-                            Ok(win_pair) => oauth_win = Some(win_pair),
-                            Err(err) => {
-                                open_url_in_system_browser(OAUTH_URL);
-                                let msg = format!(
-                                    "{err}. Страница входа открыта в браузере — вставьте ссылку после редиректа в «По токену»."
-                                );
-                                if let Ok(json) =
-                                    serde_json::to_string(&UiOutEvent::LoginError { message: &msg })
-                                {
-                                    let js =
-                                        format!("window.__yamEvent && window.__yamEvent({json});");
-                                    let _ = main_webview.evaluate_script(&js);
-                                }
+                AppEvent::BrowserLogin(flag, result) => {
+                    if let Ok(mut st) = state.lock() {
+                        if st
+                            .browser_login
+                            .as_ref()
+                            .is_some_and(|active| Arc::ptr_eq(active, &flag))
+                        {
+                            st.browser_login = None;
+                            main_window.set_visible(true);
+                            main_window.set_minimized(false);
+                            main_window.set_focus();
+                            match result {
+                                Ok(token) => st.login_with_token(&token),
+                                Err(message) => st.emit(&UiOutEvent::LoginError { message }),
                             }
                         }
-                    } else if let Some((ref w, _, _)) = oauth_win {
-                        w.set_minimized(false);
-                        w.set_visible(true);
-                        w.set_focus();
                     }
                 }
-                AppEvent::OAuthTokenCaptured(token) => {
-                    oauth_win = None;
+                AppEvent::AccountVerified(client, token, info) => {
                     if let Ok(mut st) = state.lock() {
-                        st.login_with_token(&token);
+                        st.config.token = Some(token);
+                        save_config(&st.config);
+                        st.client = Some(client);
+                        st.account = Some(info.clone());
+                        st.emit(&UiOutEvent::LoggedIn { account: &info });
                     }
                 }
                 AppEvent::WinDrag => {
@@ -3060,7 +3073,8 @@ fn main() {
                     if minimize {
                         main_window.set_visible(false);
                     } else {
-                        if let Ok(st) = state.lock() {
+                        if let Ok(mut st) = state.lock() {
+                            st.cancel_browser_login();
                             if let Some(ref p) = st.player {
                                 p.stop();
                             }
@@ -3083,8 +3097,7 @@ fn main() {
                 AppEvent::TrackAudioReady(gen, tid, bytes) => {
                     if let Ok(mut st) = state.lock() {
                         st.store_cached_audio(tid.clone(), bytes.clone());
-                        if gen == st.play_generation
-                            && st.loading_track_id.as_deref() == Some(&tid)
+                        if gen == st.play_generation && st.loading_track_id.as_deref() == Some(&tid)
                         {
                             st.loading_track_id = None;
                             let vol = st.config.volume;
@@ -3093,8 +3106,12 @@ fn main() {
                                 .as_ref()
                                 .map(|t| t.duration_secs as f32)
                                 .unwrap_or(0.0);
+                            let pending = st.pending_seek.take();
                             if let Some(ref p) = st.player {
                                 p.play_bytes_with_duration(bytes, vol, dur_hint);
+                                if let Some(pos) = pending {
+                                    p.seek(pos);
+                                }
                             }
                             if let (Some(idx), Some(track)) = (st.queue_index, track_opt) {
                                 st.emit(&UiOutEvent::NowPlaying {
@@ -3104,7 +3121,7 @@ fn main() {
                                     loading: false,
                                 });
                                 st.emit(&UiOutEvent::PlaybackTick {
-                                    position_secs: 0.0,
+                                    position_secs: pending.unwrap_or_default(),
                                     is_loaded: true,
                                     is_paused: false,
                                     energy: 0.0,
@@ -3142,9 +3159,44 @@ fn main() {
                         }
                     }
                 }
-                AppEvent::StartCustomWave(source, views) => {
+                AppEvent::RadioPage(station, tail, batch, tracks) => {
                     if let Ok(mut st) = state.lock() {
-                        if !views.is_empty() {
+                        if radio_station(&st.queue_source) == Some(station.as_str())
+                            && st.queue.last().is_some_and(|t| t.id == tail)
+                        {
+                            let mut recent: HashSet<_> = st
+                                .queue
+                                .iter()
+                                .rev()
+                                .take(25)
+                                .map(|t| t.id.clone())
+                                .collect();
+                            let before = st.queue.len();
+                            st.queue
+                                .extend(tracks.into_iter().filter(|t| recent.insert(t.id.clone())));
+                            if st.queue.len() > before {
+                                st.wave_batch_id = batch;
+                                if st.waiting_for_radio {
+                                    st.queue_index = Some(before);
+                                    st.emit_queue();
+                                    st.start_current_track();
+                                } else {
+                                    st.emit_queue();
+                                    st.prefetch_next_track();
+                                }
+                            } else if st.waiting_for_radio {
+                                st.waiting_for_radio = false;
+                                st.emit(&UiOutEvent::Error {
+                                    message: "Волна не вернула новых треков. Попробуйте ещё раз.",
+                                });
+                            }
+                        }
+                    }
+                }
+                AppEvent::StartCustomWave(source, batch, views) => {
+                    if let Ok(mut st) = state.lock() {
+                        if !views.is_empty() && st.account.is_some() {
+                            st.wave_batch_id = batch;
                             st.queue = views;
                             st.queue_index = Some(0);
                             st.queue_source = source;
@@ -3264,7 +3316,8 @@ fn main() {
                         main_window.set_focus();
                     }
                     TrayAction::Quit => {
-                        if let Ok(st) = state.lock() {
+                        if let Ok(mut st) = state.lock() {
+                            st.cancel_browser_login();
                             if let Some(ref p) = st.player {
                                 p.stop();
                             }
@@ -3352,6 +3405,18 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_and_radio_commands() {
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"open_oauth"}"#).unwrap(),
+            IpcCommand::OpenOAuth
+        ));
+        assert_eq!(radio_station("artist"), None);
+        assert_eq!(radio_station("wave"), Some("user:onyourwave"));
+        assert_eq!(radio_station("artist:42"), Some("artist:42"));
+        assert_eq!(radio_station("likes"), None);
+    }
 
     #[test]
     fn test_extract_token() {

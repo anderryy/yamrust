@@ -27,7 +27,7 @@ enum AudioCmd {
     SetVolume(f32),
     SetCrossfade(f32),
     SetSpeed(f32),
-    Seek(f32),
+    Seek(u64, f32),
 }
 
 struct FadingSink {
@@ -109,7 +109,82 @@ impl BiquadBand {
     }
 }
 
+// The audio callback is the sole writer. Keep the last 24 ms of the actual
+// stereo mix, including the volume of both sinks during a transition.
+const SCOPE_LEN: usize = 1152;
+struct Scope {
+    samples: Vec<AtomicI32>,
+    cursor: AtomicU64,
+}
+
+impl Scope {
+    fn new() -> Self {
+        Self {
+            samples: (0..SCOPE_LEN).map(|_| AtomicI32::new(0)).collect(),
+            cursor: AtomicU64::new(0),
+        }
+    }
+    fn push(&self, left: f32, right: f32) {
+        let n = self.cursor.load(Ordering::Relaxed);
+        let sample = if left.abs() >= right.abs() {
+            left
+        } else {
+            right
+        };
+        self.samples[n as usize % SCOPE_LEN]
+            .store((sample.clamp(-1., 1.) * 32767.) as i32, Ordering::Relaxed);
+        self.cursor.store(n.wrapping_add(1), Ordering::Release);
+    }
+    fn snapshot(&self) -> Vec<i16> {
+        let start = self.cursor.load(Ordering::Acquire) as usize % SCOPE_LEN;
+        (0..SCOPE_LEN)
+            .step_by(4)
+            .map(|i| {
+                (i..i + 4)
+                    .map(|k| self.samples[(start + k) % SCOPE_LEN].load(Ordering::Relaxed) as i16)
+                    .max_by_key(|v| v.unsigned_abs())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+}
+
+struct MonitoredMix {
+    inner: rodio::dynamic_mixer::DynamicMixer<f32>,
+    scope: Arc<Scope>,
+    left: Option<f32>,
+}
+
+impl Iterator for MonitoredMix {
+    type Item = f32;
+    fn next(&mut self) -> Option<f32> {
+        // Keep the bus alive between tracks. Only silence is written when idle.
+        let x = self.inner.next().unwrap_or(0.);
+        if let Some(left) = self.left.take() {
+            self.scope.push(left, x);
+        } else {
+            self.left = Some(x);
+        }
+        Some(x)
+    }
+}
+impl Source for MonitoredMix {
+    fn current_frame_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> u16 {
+        2
+    }
+    fn sample_rate(&self) -> u32 {
+        48000
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
 pub struct AudioPlayer {
+    scope: Arc<Scope>,
     tx: Sender<AudioCmd>,
     state: Arc<Mutex<AudioState>>,
     play_seq: Arc<AtomicU64>,
@@ -250,6 +325,9 @@ where
 
     #[inline]
     fn try_seek(&mut self, pos: Duration) -> Result<(), SeekError> {
+        self.meter_count = 0;
+        self.meter_sum_sq = 0.0;
+        self.sample_idx = 0;
         for band in &mut self.bands {
             band.x1 = [0.0; 2];
             band.x2 = [0.0; 2];
@@ -342,21 +420,30 @@ impl AudioPlayer {
         let energy_bits = Arc::new(AtomicU32::new(0f32.to_bits()));
         let energy_bg = Arc::clone(&energy_bits);
 
+        let scope = Arc::new(Scope::new());
+        let scope_bg = scope.clone();
         let (init_tx, init_rx) = mpsc::channel::<Result<(), String>>();
 
         std::thread::spawn(move || {
             let stream_res = OutputStream::try_default();
             let (_stream, stream_handle) = match stream_res {
-                Ok(pair) => {
-                    let _ = init_tx.send(Ok(()));
-                    pair
-                }
+                Ok(pair) => pair,
                 Err(e) => {
                     let _ = init_tx.send(Err(format!("Не удалось инициализировать аудио: {e}")));
                     return;
                 }
             };
 
+            let (mixer, inner) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+            if let Err(e) = stream_handle.play_raw(MonitoredMix {
+                inner,
+                scope: scope_bg,
+                left: None,
+            }) {
+                let _ = init_tx.send(Err(format!("Ошибка вывода аудио: {e}")));
+                return;
+            }
+            let _ = init_tx.send(Ok(()));
             let mut sink: Option<Sink> = None;
             let mut fading_out: Option<FadingSink> = None;
             let mut fade_in: Option<(Instant, f32)> = None;
@@ -371,7 +458,19 @@ impl AudioPlayer {
             let mut early_finished_sent_seq: u64 = 0;
 
             loop {
-                while let Ok(cmd) = rx.try_recv() {
+                // A command wakes the worker immediately, even when the track is paused.
+                let first = match rx.recv_timeout(Duration::from_millis(12)) {
+                    Ok(cmd) => Some(cmd),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                };
+                let mut commands = first.into_iter().chain(rx.try_iter()).peekable();
+                while let Some(cmd) = commands.next() {
+                    if matches!(cmd, AudioCmd::Seek(..))
+                        && matches!(commands.peek(), Some(AudioCmd::Seek(..)))
+                    {
+                        continue;
+                    }
                     match cmd {
                         AudioCmd::Play(seq, bytes, vol, duration_hint_secs) => {
                             if seq < seq_bg.load(Ordering::Acquire) {
@@ -433,7 +532,8 @@ impl AudioPlayer {
                                         Arc::clone(&eq_bg),
                                         Arc::clone(&energy_bg),
                                     );
-                                    if let Ok(new_sink) = Sink::try_new(&stream_handle) {
+                                    {
+                                        let (new_sink, output) = Sink::new_idle();
                                         new_sink.set_speed(playback_speed);
                                         if should_crossfade {
                                             new_sink.set_volume(0.0);
@@ -442,6 +542,7 @@ impl AudioPlayer {
                                             new_sink.set_volume(master_volume);
                                         }
                                         new_sink.append(wrapped);
+                                        mixer.add(output);
                                         sink = Some(new_sink);
                                         base_pos_secs = 0.0;
                                         play_started_at = Some(Instant::now());
@@ -549,22 +650,34 @@ impl AudioPlayer {
                                 s.set_speed(playback_speed);
                             }
                         }
-                        AudioCmd::Seek(secs) => {
+                        AudioCmd::Seek(seq, secs) => {
+                            if active_seq != seq || seq_bg.load(Ordering::Acquire) != seq {
+                                continue;
+                            }
                             if let Some(prev_fading) = fading_out.take() {
                                 prev_fading.sink.stop();
                             }
                             fade_in = None;
                             if let Some(ref s) = sink {
                                 s.set_volume(master_volume);
-                                let target = Duration::from_secs_f32(secs.max(0.0));
+                                // Rodio 0.19 Speed::try_seek multiplies the target by its factor.
+                                let target =
+                                    Duration::from_secs_f32(secs.max(0.0) / playback_speed);
                                 if s.try_seek(target).is_ok() {
+                                    early_finished_sent_seq = 0;
                                     base_pos_secs = secs.max(0.0);
                                     if !paused {
                                         play_started_at = Some(Instant::now());
                                     }
                                     if let Ok(mut st) = state_bg.lock() {
                                         st.position_secs = base_pos_secs;
+                                        st.track_finished = false;
                                     }
+                                } else if let Ok(mut st) = state_bg.lock() {
+                                    st.position_secs = base_pos_secs
+                                        + play_started_at
+                                            .map(|t| t.elapsed().as_secs_f32() * playback_speed)
+                                            .unwrap_or_default();
                                 }
                             }
                         }
@@ -642,13 +755,6 @@ impl AudioPlayer {
                         }
                     }
                 }
-
-                let sleep_ms = if fade_in.is_some() || fading_out.is_some() {
-                    25
-                } else {
-                    80
-                };
-                std::thread::sleep(Duration::from_millis(sleep_ms));
             }
         });
 
@@ -657,6 +763,7 @@ impl AudioPlayer {
             .map_err(|e| format!("Ошибка потока аудио: {e}"))??;
 
         Ok(Self {
+            scope,
             tx,
             state,
             play_seq,
@@ -731,13 +838,22 @@ impl AudioPlayer {
         let _ = self.tx.send(AudioCmd::SetVolume(volume));
     }
 
+    pub fn scope(&self) -> Vec<i16> {
+        self.scope.snapshot()
+    }
+
     pub fn seek(&self, secs: f32) {
+        if !secs.is_finite() {
+            return;
+        }
         if let Ok(mut st) = self.state.lock() {
             if st.is_loaded {
                 st.position_secs = secs.max(0.0);
             }
         }
-        let _ = self.tx.send(AudioCmd::Seek(secs));
+        let _ = self
+            .tx
+            .send(AudioCmd::Seek(self.play_seq.load(Ordering::Acquire), secs));
     }
 
     pub fn state(&self) -> AudioState {
@@ -754,6 +870,72 @@ impl AudioPlayer {
 #[cfg(test)]
 mod tests {
     use super::{compute_normalization_gain, crossfade_gains, soft_limit_i16, BiquadBand};
+
+    #[test]
+    fn output_follows_pause_seek_resume_and_mute() {
+        use super::*;
+        let (mixer, inner) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+        let scope = Arc::new(Scope::new());
+        let mut bus = MonitoredMix {
+            inner,
+            scope: scope.clone(),
+            left: None,
+        };
+        let (sink, output) = Sink::new_idle();
+        let pcm = [vec![0.25f32; 96000], vec![-0.5; 96000]].concat();
+        sink.append(rodio::buffer::SamplesBuffer::new(2, 48000, pcm));
+        mixer.add(output);
+        let mut block = || {
+            for _ in 0..SCOPE_LEN * 6 {
+                bus.next();
+            }
+            scope.snapshot()
+        };
+        assert!(block().iter().all(|v| *v > 0));
+        sink.pause();
+        assert!(block().iter().all(|v| *v == 0));
+        std::thread::scope(|s| {
+            let seek = s.spawn(|| sink.try_seek(Duration::from_millis(1200)));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !seek.is_finished() && Instant::now() < deadline {
+                block();
+                std::thread::yield_now();
+            }
+            assert!(seek.join().unwrap().is_ok());
+        });
+        sink.play();
+        assert!(block().iter().all(|v| *v < 0));
+        sink.set_volume(0.);
+        assert!(block().iter().all(|v| *v == 0));
+    }
+    #[test]
+    fn scope_observes_post_gain_mix_and_silence() {
+        use super::*;
+        let (mixer, inner) = rodio::dynamic_mixer::mixer::<f32>(2, 48000);
+        let scope = Arc::new(Scope::new());
+        let mut bus = MonitoredMix {
+            inner,
+            scope: scope.clone(),
+            left: None,
+        };
+        for _ in 0..SCOPE_LEN * 2 {
+            assert_eq!(bus.next(), Some(0.));
+        }
+        assert!(scope.snapshot().iter().all(|x| *x == 0));
+        for v in [0.25, 0.5] {
+            mixer.add(
+                rodio::buffer::SamplesBuffer::new(2, 48000, vec![v; SCOPE_LEN * 4]).amplify(0.5),
+            );
+        }
+        for _ in 0..SCOPE_LEN * 2 {
+            assert_eq!(bus.next(), Some(0.375));
+        }
+        assert!(scope.snapshot().iter().all(|x| *x == 12287));
+        for _ in 0..SCOPE_LEN * 6 {
+            bus.next();
+        }
+        assert!(scope.snapshot().iter().all(|x| *x == 0));
+    }
 
     #[test]
     fn normalization_clamps_quiet_and_loud_tracks() {

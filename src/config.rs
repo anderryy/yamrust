@@ -20,6 +20,7 @@ fn default_speed() -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
+    #[cfg_attr(windows, serde(default, with = "protected_token"))]
     pub token: Option<String>,
     #[serde(default = "default_volume")]
     pub volume: f32,
@@ -97,5 +98,84 @@ pub fn save_config(cfg: &AppConfig) {
     }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = fs::write(path, json);
+    }
+}
+
+#[cfg(windows)]
+mod protected_token {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{Deserialize, Deserializer, Serializer};
+    use windows::Win32::Security::Cryptography::{
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+    use windows::Win32::System::Memory::LocalFree;
+
+    fn dpapi(mut data: Vec<u8>, protect: bool) -> Option<Vec<u8>> {
+        let input = CRYPT_INTEGER_BLOB {
+            cbData: data.len().try_into().ok()?,
+            pbData: data.as_mut_ptr(),
+        };
+        let mut output = CRYPT_INTEGER_BLOB::default();
+        // The input stays live throughout the call. DPAPI owns the returned
+        // allocation until we copy it and release it with LocalFree.
+        unsafe {
+            let ok = if protect {
+                CryptProtectData(
+                    &input,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            } else {
+                CryptUnprotectData(
+                    &input,
+                    None,
+                    None,
+                    None,
+                    None,
+                    CRYPTPROTECT_UI_FORBIDDEN,
+                    &mut output,
+                )
+            };
+            if !ok.as_bool() || output.pbData.is_null() {
+                return None;
+            }
+            let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+            LocalFree(output.pbData as isize);
+            Some(result)
+        }
+    }
+
+    pub fn serialize<S: Serializer>(token: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+        let Some(token) = token else {
+            return s.serialize_none();
+        };
+        let protected = dpapi(token.as_bytes().to_vec(), true)
+            .ok_or_else(|| serde::ser::Error::custom("Не удалось защитить токен"))?;
+        s.serialize_str(&format!("dpapi:{}", STANDARD.encode(protected)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+        Ok(Option::<String>::deserialize(d)?.and_then(|token| {
+            let Some(encoded) = token.strip_prefix("dpapi:") else {
+                return Some(token);
+            };
+            String::from_utf8(dpapi(STANDARD.decode(encoded).ok()?, false)?).ok()
+        }))
+    }
+
+    #[test]
+    fn migrates_old_session_on_save() {
+        use super::AppConfig;
+        let cfg: AppConfig = serde_json::from_str(r#"{"token":"test-only-session"}"#).unwrap();
+        let text = serde_json::to_string(&cfg).unwrap();
+        assert!(text.contains("dpapi:") && !text.contains("test-only-session"));
+        assert_eq!(
+            serde_json::from_str::<AppConfig>(&text).unwrap().token,
+            cfg.token
+        );
     }
 }

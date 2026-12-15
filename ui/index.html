@@ -220,7 +220,7 @@
       <!-- Center Stage: Cover + Silhouette + Controls -->
       <div class="wave-center">
           <h1 class="wave-heading">
-            <button id="wave-heading" type="button" class="wave-heading__btn" disabled>Моя волна</button>
+            <span id="wave-heading" class="wave-heading__btn">Моя волна</span>
           </h1>
 
           <div id="wave-visual" class="wave-visual">
@@ -317,12 +317,9 @@
                   <path d="M12 20.1C12 20.1 3.2 14.6 3.2 8.7 3.2 5.95 5.35 3.9 7.95 3.9c1.55 0 2.98.78 4.05 2.02C13.07 4.68 14.5 3.9 16.05 3.9c2.6 0 4.75 2.05 4.75 4.8 0 5.9-8.8 11.4-8.8 11.4z"/>
                 </svg>
               </button>
-              <button id="btn-wave-queue" type="button" class="glass-circle" aria-label="Очередь потока" aria-expanded="false">
-                <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">
-                  <circle cx="4.8" cy="6.5" r="1.4" fill="currentColor"/>
-                  <circle cx="4.8" cy="12" r="1.4" fill="currentColor"/>
-                  <circle cx="4.8" cy="17.5" r="1.4" fill="currentColor"/>
-                  <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M9 6.5h11.5M9 12h11.5M9 17.5h11.5"/>
+              <button id="btn-wave-queue" type="button" class="glass-circle" aria-label="Настроение Моей волны" title="Настроение Моей волны" aria-expanded="false">
+                <svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9"/><path d="M8 14a4.8 4.8 0 0 0 8 0M9 9v1m6-1v1"/>
                 </svg>
               </button>
             </div>
@@ -364,7 +361,12 @@
                   <circle cx="11" cy="17" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
                 </svg>
               </button>
-              <button id="btn-wave-lyrics" type="button" class="glass-circle" aria-label="Текст песни и очередь" title="Текст песни">
+              <button id="btn-wave-expand" type="button" class="glass-circle" aria-label="Развернуть плеер" title="Развернуть плеер">
+                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
+                </svg>
+              </button>
+              <button id="btn-wave-lyrics" type="button" class="glass-circle" aria-label="Текст песни" title="Текст песни">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M4 6h10"/>
                   <path d="M4 11h16"/>
@@ -377,6 +379,7 @@
           </div>
 
           <p id="wave-subline" class="wave-subline" hidden></p>
+          <button id="start-my-wave" type="button" class="btn btn--glass btn--sm" hidden>Включить Мою волну</button>
           <button id="wave-inline-lyric" type="button" class="wave-inline-lyric" hidden aria-label="Открыть полный текст песни"></button>
         </div>
 
@@ -395,16 +398,6 @@
           </div>
         </div>
         <div class="tune-drawer__sections">
-          <div class="tune-drawer__section">
-            <p class="tune-drawer__label">Настроение</p>
-            <div class="wave-settings-group" role="group" aria-label="Настроение">
-              <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all">Любое</button>
-              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
-              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
-              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
-              <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
-            </div>
-          </div>
           <div class="tune-drawer__section">
             <p class="tune-drawer__label">Характер</p>
             <div class="wave-settings-group" role="group" aria-label="Характер">
@@ -425,14 +418,12 @@
         </div>
       </aside>
 
-      <!-- Popover Queue Drawer -->
-      <aside id="wave-queue-drawer" class="queue-drawer glass-pill" aria-label="Очередь Моей волны" hidden>
+      <canvas id="wave-scope" class="wave-scope" aria-hidden="true"></canvas>
+      <aside id="wave-queue-drawer" class="queue-drawer glass-pill" aria-label="Настроение Моей волны" hidden>
         <div class="queue-drawer__head">
-          <h2>Далее в потоке</h2>
+          <h2>Настроение</h2>
           <div class="queue-drawer__actions">
-            <button id="btn-wave-clear-upcoming" type="button" class="btn btn--ghost btn--sm" hidden>Очистить</button>
-            <button id="btn-refresh-wave" type="button" class="btn btn--glass btn--sm">Обновить</button>
-            <button id="btn-close-queue" type="button" class="icon-btn" aria-label="Закрыть очередь">
+            <button id="btn-close-queue" type="button" class="icon-btn" aria-label="Закрыть настроение">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <line x1="18" y1="6" x2="6" y2="18"/>
                 <line x1="6" y1="6" x2="18" y2="18"/>
@@ -440,17 +431,16 @@
             </button>
           </div>
         </div>
-        <div id="wave-loading" class="tracks-skeleton" hidden aria-busy="true">
-          <div class="skeleton-row"></div>
-          <div class="skeleton-row"></div>
-          <div class="skeleton-row"></div>
+        <div class="mood-options" role="group" aria-label="Настроение Моей волны">
+          <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all" aria-pressed="true">Любое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
         </div>
-        <div id="wave-empty" class="empty-island" hidden>
-          <h3>Поток пока пуст</h3>
-          <p>Нажмите «Обновить», чтобы загрузить треки Моей волны.</p>
-        </div>
-        <div id="wave-list-wrap" class="queue-drawer__scroll">
-          <div id="wave-tracks" class="tracks-list tracks-list--compact" role="list"></div>
+        <p id="wave-loading" role="status" hidden>Подбираем музыку…</p>
+        <div id="wave-empty" hidden>
+          <button id="btn-refresh-wave" type="button" class="btn btn--glass btn--sm">Повторить загрузку</button>
         </div>
       </aside>
     </section>
@@ -953,6 +943,8 @@
                 <h1 id="artist-page-name">Исполнитель</h1>
                 <p class="collection-hero__meta">
                   <span id="artist-page-likes" class="count-pill num" hidden>0 лайков</span>
+                  <span id="artist-listeners" class="count-pill num" hidden></span>
+                  <span id="artist-plays" class="count-pill num" hidden></span>
                 </p>
                 <div class="collection-hero__actions">
                   <button id="btn-artist-play-popular" type="button" class="btn btn--primary btn--lg">
@@ -993,7 +985,7 @@
 
             <div id="artist-albums-section" class="entity-section" hidden>
               <div class="section-bar section-bar--sub">
-                <h2>Популярные альбомы</h2>
+                <h2><button id="artist-releases" type="button" class="release-link">Популярные релизы <span aria-hidden="true">›</span></button></h2>
               </div>
               <div id="artist-albums-grid" class="playlists-grid" role="list"></div>
             </div>
@@ -1031,7 +1023,7 @@
                   <span id="album-explicit-badge" class="explicit-badge" title="Ненормативная лексика" hidden>E</span>
                 </div>
                 <p class="collection-hero__meta">
-                  <button id="btn-album-artist-link" type="button" class="inline-entity-link" hidden>Исполнитель</button>
+                  <span id="btn-album-artist-link" class="inline-entity-link" hidden></span>
                   <span id="album-page-meta" class="count-pill num" hidden></span>
                   <span id="album-page-time" class="count-pill num">0 мин</span>
                 </p>
@@ -1071,6 +1063,13 @@
               </div>
               <div id="album-tracks" class="tracks-list" role="list"></div>
             </div>
+            <p id="release-label" class="release-label" hidden></p>
+          </div>
+          <div id="releases-view" class="tab-stack" hidden>
+            <div class="section-bar"><h1 id="releases-title">Все релизы</h1></div>
+            <div id="releases-grid" class="playlists-grid" role="list"></div>
+            <p id="releases-status" role="status"></p>
+            <button type="button" id="releases-retry" class="btn btn--glass" hidden>Попробовать снова</button>
           </div>
         </section>
       </div>
@@ -1228,7 +1227,7 @@
               <h2 id="focus-title" class="focus-title">Ничего не играет</h2>
               <span id="focus-explicit-badge" class="explicit-badge" title="Ненормативная лексика" hidden>E</span>
             </div>
-            <button id="btn-focus-artist" type="button" class="focus-artist-link">Выберите трек</button>
+            <div id="btn-focus-artist" class="focus-artist-link">Выберите трек</div>
           </div>
 
           <div class="focus-progress">
@@ -1291,7 +1290,8 @@
 
         <div class="focus-side">
           <div id="focus-queue-pane" class="focus-pane">
-            <div class="focus-queue-scroll">
+            <canvas id="focus-scope" aria-hidden="true" hidden></canvas>
+            <div class="focus-queue-scroll" id="focus-track-list">
               <div id="focus-queue-prev-wrap" class="focus-queue-group focus-queue-group--prev" hidden>
                 <div id="focus-queue-prev" class="focus-queue-list tracks-list tracks-list--compact" role="list"></div>
               </div>

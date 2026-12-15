@@ -17,6 +17,9 @@ fn main() {
         .filter(|p| !p.trim().is_empty() && PathBuf::from(p).exists())
         .unwrap_or_else(|| fallback.to_string_lossy().into_owned());
     println!("cargo:rustc-env=YAMRUST_SETUP_PAYLOAD_PATH={payload_path}");
+    if env::var_os("YAMRUST_SETUP_PAYLOAD").is_some() {
+        println!("cargo:rerun-if-changed={payload_path}");
+    }
 
     #[cfg(target_os = "windows")]
     {

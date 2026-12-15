@@ -209,7 +209,6 @@
     btnWaveQueue: document.getElementById("btn-wave-queue"),
     waveQueueDrawer: document.getElementById("wave-queue-drawer"),
     btnCloseQueue: document.getElementById("btn-close-queue"),
-    btnWaveClearUpcoming: document.getElementById("btn-wave-clear-upcoming"),
     btnRefreshWave: document.getElementById("btn-refresh-wave"),
 
     btnWavePrev: document.getElementById("btn-wave-prev"),
@@ -227,8 +226,6 @@
 
     waveLoading: document.getElementById("wave-loading"),
     waveEmpty: document.getElementById("wave-empty"),
-    waveListWrap: document.getElementById("wave-list-wrap"),
-    waveTracks: document.getElementById("wave-tracks"),
 
     mainScroll: document.getElementById("main-scroll"),
     floatingDock: document.getElementById("floating-dock"),
@@ -965,6 +962,7 @@
     els.tabWave.hidden = !isWave;
     els.mainScroll.hidden = isWave;
     els.floatingDock.hidden = isWave;
+    syncScope();
 
     ["home", "collection", "search"].forEach((k) => {
       document.getElementById("tab-" + k).hidden = k !== tabKey;
@@ -1104,6 +1102,29 @@
     return num;
   }
 
+  // Names may contain commas. Use the service's artist IDs, never split display text.
+  function renderCredits(container, item) {
+    const artists = item.credits?.length ? item.credits :
+      [{ id: item.artist_id, name: item.artists || "Исполнитель" }];
+    container.replaceChildren();
+    artists.forEach(({ id, name }, index) => {
+      if (index) container.append(", ");
+      if (!id) { container.append(name); return; }
+      const link = document.createElement("button");
+      link.type = "button";
+      link.className = "credit";
+      link.textContent = name;
+      link.addEventListener("keydown", e => e.stopPropagation());
+      link.addEventListener("click", e => {
+        e.stopPropagation();
+        closeWavePopovers();
+        closeTrackContextMenu();
+        openArtistPage(String(id), name);
+      });
+      container.append(link);
+    });
+  }
+
   function buildTrackRow(track, idx, fullList, source, opts = {}) {
     const playingId = state.currentTrack ? state.currentTrack.id : null;
     const isPlaying = state.isLoaded && !state.isPaused;
@@ -1170,14 +1191,8 @@
       titleRow.appendChild(exp);
     }
     const artist = document.createElement("span");
-    artist.className = "track-artist" + (track.artist_id ? " is-link" : "");
-    artist.textContent = track.artists;
-    if (track.artist_id) {
-      artist.addEventListener("click", (e) => {
-        e.stopPropagation();
-        openArtistPage(track.artist_id, track.artists);
-      });
-    }
+    artist.className = "track-artist";
+    renderCredits(artist, track);
     main.appendChild(titleRow);
     main.appendChild(artist);
     row.appendChild(main);
@@ -1396,26 +1411,9 @@
 
   function renderWave() {
     state.dirty.wave = false;
-    const activeList = state.queue.length > 0 ? state.queue : state.waveTracks;
-    const rowSource = state.queue.length > 0 ? "focus_queue" : "wave";
-    const curIdx = state.queueIndex >= 0 ? state.queueIndex : 0;
-    const hasUpcoming = state.queue.length > curIdx + 1;
-    if (els.btnWaveClearUpcoming) {
-      els.btnWaveClearUpcoming.hidden = !hasUpcoming;
-    }
-    const isLoading = state.loadingWave && activeList.length === 0;
-    els.waveLoading.hidden = !isLoading;
-    if (isLoading) {
-      els.waveListWrap.hidden = true;
-      els.waveEmpty.hidden = true;
-      return;
-    }
-    const hasTracks = activeList.length > 0;
-    els.waveEmpty.hidden = hasTracks;
-    els.waveListWrap.hidden = !hasTracks;
-    if (hasTracks) {
-      renderTrackList(els.waveTracks, activeList, rowSource, els.waveListWrap);
-    }
+    els.waveLoading.hidden = !state.loadingWave;
+    els.waveEmpty.hidden = state.loadingWave || state.waveTracks.length > 0;
+    els.btnWavePlay.disabled = !state.currentTrack && state.loadingWave;
   }
 
   const GENRE_LABELS = {
@@ -1818,7 +1816,11 @@
 
       const meta = document.createElement("div");
       meta.className = "pl-card__count num";
-      meta.textContent = formatAlbumMeta(alb) || "Альбом";
+      if (alb.credits?.length) {
+        renderCredits(meta, alb);
+        const details = formatAlbumMeta({ ...alb, artists: "" });
+        if (details) meta.append(" · " + details);
+      } else meta.textContent = formatAlbumMeta(alb) || "Альбом";
 
       card.appendChild(art);
       card.appendChild(titleRow);
@@ -1842,6 +1844,7 @@
 
   function showEntityShell(backLabel) {
     if (state.focusOpen) closeFocusOverlay();
+    document.getElementById("releases-view").hidden = true;
     if (!state.showingEntity) {
       state.entityOriginTab = state.activeTab || "collection";
     }
@@ -1926,6 +1929,7 @@
     if (state.entityHistory.length > 0) {
       const prev = state.entityHistory[state.entityHistory.length - 1];
       if (prev.kind === "artist") openArtistPage(prev.id, prev.label, false);
+      else if (prev.kind === "releases") openReleases(prev.id, prev.name, false);
       else openAlbumPage(prev.id, prev.label, false);
       return;
     }
@@ -1935,6 +1939,38 @@
     state.activeTab = "";
     switchTab(targetTab, { keepDetail: true });
   }
+
+  const discographies = new Map();
+  function openReleases(id, name, push = true) {
+    if (push) state.entityHistory.push({ kind: "releases", id, label: "Все релизы", name });
+    showEntityShell();
+    updateEntityBackLabel();
+    els.entityLoading.hidden = els.entityError.hidden = els.artistPageView.hidden = els.albumPageView.hidden = true;
+    document.getElementById("releases-view").hidden = false;
+    document.getElementById("releases-title").textContent = "Все релизы · " + name;
+    const grid = document.getElementById("releases-grid");
+    const status = document.getElementById("releases-status");
+    const retry = document.getElementById("releases-retry");
+    retry.hidden = true;
+    grid.replaceChildren();
+    const albums = discographies.get(id);
+    if (albums) {
+      renderAlbumCards(grid, albums);
+      status.textContent = albums.length ? "" : "У артиста пока нет доступных релизов.";
+    } else {
+      status.textContent = "Загружаем дискографию…";
+      sendIpc({ cmd: "load_releases", artist_id: id });
+    }
+  }
+
+  document.getElementById("artist-releases").onclick = () => {
+    const artist = state.currentArtistPage?.artist;
+    if (artist) openReleases(artist.id, artist.name);
+  };
+  document.getElementById("releases-retry").onclick = () => {
+    const page = state.entityHistory.at(-1);
+    if (page?.kind === "releases") openReleases(page.id, page.name, false);
+  };
 
   function renderArtistPage(artist, liked) {
     state.currentArtistPage = { artist, liked };
@@ -1954,7 +1990,14 @@
     } else {
       els.artistPageLikes.hidden = true;
     }
-
+    for (const [id, count, label] of [
+      ["artist-listeners", artist.monthly_listeners, "слушателей за месяц"],
+      ["artist-plays", artist.play_count, "прослушиваний"],
+    ]) {
+      const pill = document.getElementById(id);
+      pill.hidden = !Number.isFinite(count);
+      pill.textContent = pill.hidden ? "" : count.toLocaleString("ru-RU") + " " + label;
+    }
     els.btnArtistLike.classList.toggle("is-liked", Boolean(liked));
     els.btnArtistLike.setAttribute("aria-pressed", liked ? "true" : "false");
     els.btnArtistPlayPopular.disabled = (artist.popular_tracks || []).length === 0;
@@ -1996,8 +2039,7 @@
 
     if (album.artists) {
       els.btnAlbumArtistLink.hidden = false;
-      els.btnAlbumArtistLink.textContent = album.artists;
-      els.btnAlbumArtistLink.disabled = !album.artist_id;
+      renderCredits(els.btnAlbumArtistLink, album);
     } else {
       els.btnAlbumArtistLink.hidden = true;
     }
@@ -2017,6 +2059,9 @@
     els.albumPageTime.textContent = formatTrackCount(tracks.length) + " · " + formatCollectionDuration(tracks);
     els.btnAlbumPlay.disabled = tracks.length === 0;
     els.btnAlbumShuffle.disabled = tracks.length === 0;
+    const label = document.getElementById("release-label");
+    label.hidden = !album.labels?.length;
+    label.textContent = label.hidden ? "" : (album.labels.length === 1 ? "Лейбл · " : "Лейблы · ") + album.labels.join(", ");
     els.albumTracksWrap.hidden = tracks.length === 0;
     if (tracks.length > 0) {
       renderTrackList(els.albumTracks, tracks, "album", els.mainScroll);
@@ -2620,6 +2665,7 @@
   }
 
   function updateWaveSubline() {
+    document.getElementById("start-my-wave").hidden = !state.queueSource || state.queueSource === "wave";
     const moodNames = {
       all: "Поток «Моя волна»",
       active: "Волна · Бодрое",
@@ -2642,17 +2688,7 @@
       else if (state.activeWaveLanguage === "not-russian") parts.push("Иностранный");
       prefix = parts.join(" · ");
     }
-    const activeList = state.queue.length > 0 ? state.queue : state.waveTracks;
-    let nextTitle = "";
-    if (state.currentTrack && activeList.length > 1) {
-      let idx = state.queue.length > 0 ? state.queueIndex : -1;
-      if (idx < 0 || idx >= activeList.length) {
-        idx = activeList.findIndex((t) => t.id === state.currentTrack.id);
-      }
-      if (idx >= 0 && idx + 1 < activeList.length) {
-        nextTitle = activeList[idx + 1].title;
-      }
-    }
+    if (state.queueSource && !isRadio()) prefix = formatQueueSource(state.queueSource);
     if (!state.currentTrack) {
       els.waveSubline.hidden = true;
       return;
@@ -2661,7 +2697,7 @@
     if (state.isLoadingTrack) {
       els.waveSubline.textContent = `${prefix} · Загрузка трека…`;
     } else {
-      els.waveSubline.textContent = nextTitle ? `${prefix} · Далее: ${nextTitle}` : prefix;
+      els.waveSubline.textContent = prefix;
     }
   }
 
@@ -2682,7 +2718,6 @@
       state.lastRenderedTrackId = null;
       els.tabWave.classList.remove("has-track");
       els.waveHeading.textContent = "Моя волна";
-      els.waveHeading.disabled = true;
       els.waveCover.classList.remove("is-clickable");
       applyArtistBackdrop(null);
       setArtImage(els.waveCover, els.waveCoverFallback, null, 214);
@@ -2705,7 +2740,6 @@
       els.focusTitle.textContent = "Ничего не играет";
       els.focusExplicitBadge.hidden = true;
       els.btnFocusArtist.textContent = "Выберите трек";
-      els.btnFocusArtist.disabled = true;
       syncNowPlayingLikeButtons();
       updateWaveSubline();
       updatePlaybackControlsUi();
@@ -2726,8 +2760,7 @@
 
     const coverLg = tr.cover_lg || tr.cover_sm;
     els.tabWave.classList.add("has-track");
-    els.waveHeading.textContent = tr.artists;
-    els.waveHeading.disabled = !tr.artist_id;
+    renderCredits(els.waveHeading, tr);
     els.waveCover.classList.toggle("is-clickable", Boolean(tr.album_id));
 
     if (trackChanged || opts.artistVisualUpdated) {
@@ -2764,20 +2797,19 @@
     els.btnWaveInfo.disabled = false;
     els.btnOpenAlbum.hidden = !tr.album_id;
     els.infoTrackTitle.textContent = tr.title + (tr.explicit ? " [E]" : "");
-    els.infoTrackArtist.textContent = tr.artists;
+    renderCredits(els.infoTrackArtist, tr);
     const metaParts = [];
     if (tr.album) metaParts.push("Альбом: " + tr.album);
     metaParts.push("Длительность: " + formatTime(tr.duration_secs));
     els.infoTrackMeta.textContent = metaParts.join(" · ");
 
     els.dockTitle.textContent = tr.title;
-    els.dockArtist.textContent = tr.artists;
+    renderCredits(els.dockArtist, tr);
     els.btnDockDislike.disabled = false;
     els.btnDockMore.disabled = false;
     els.focusTitle.textContent = tr.title;
     els.focusExplicitBadge.hidden = !tr.explicit;
-    els.btnFocusArtist.textContent = tr.artists;
-    els.btnFocusArtist.disabled = !tr.artist_id;
+    renderCredits(els.btnFocusArtist, tr);
 
     syncNowPlayingLikeButtons();
 
@@ -2822,6 +2854,7 @@
     els.waveProgressFill.style.setProperty("--progress", ratio);
     els.focusProgressFill.style.setProperty("--progress", ratio);
 
+    syncScope();
     const playing = state.isLoaded && !state.isPaused;
     els.focusOverlay.classList.toggle("is-paused", !playing);
     [els.btnPlay, els.btnWavePlay, els.btnFocusPlay].forEach((btn) => {
@@ -2850,6 +2883,7 @@
   }
 
   function updateVolumeUi() {
+    syncScope();
     const vol = Math.min(1, Math.max(0, state.volume));
     els.volumeRange.value = String(vol);
     els.waveVolumeRange.value = String(vol);
@@ -2883,9 +2917,15 @@
   }
 
   // Event Bindings
+  function setBrowserPending(pending) {
+    els.btnOAuth.setAttribute("aria-busy", String(pending));
+    els.btnOAuth.querySelector("span").textContent = pending ? "Отменить вход" : "Войти через Яндекс";
+  }
   els.btnOAuth.addEventListener("click", () => {
-    setAuthStatus("Открываю окно авторизации Яндекса…", false);
-    sendIpc({ cmd: "open_oauth" });
+    const cancel = els.btnOAuth.getAttribute("aria-busy") === "true";
+    setBrowserPending(!cancel);
+    setAuthStatus(cancel ? "" : "Завершите вход в браузере. YamRust откроется автоматически.", false);
+    sendIpc({ cmd: cancel ? "cancel_oauth" : "open_oauth" });
   });
 
   els.btnToggleToken.addEventListener("click", () => {
@@ -2975,14 +3015,6 @@
     b.addEventListener("click", () => sendIpc({ cmd: "win_close" }))
   );
 
-  els.waveHeading.addEventListener("click", () => {
-    const tr = state.currentTrack;
-    if (tr && tr.artist_id) {
-      openArtistPage(tr.artist_id, tr.artists);
-    } else if (state.waveTracks.length > 0 && state.waveTracks[0].artist_id) {
-      openArtistPage(state.waveTracks[0].artist_id, state.waveTracks[0].artists);
-    }
-  });
 
   els.waveCover.addEventListener("click", () => {
     const tr = state.currentTrack || (state.waveTracks && state.waveTracks[0]);
@@ -3106,12 +3138,6 @@
     }
   });
 
-  els.btnAlbumArtistLink.addEventListener("click", () => {
-    const alb = state.currentAlbumPage && (state.currentAlbumPage.album || state.currentAlbumPage);
-    if (alb && alb.artist_id) {
-      openArtistPage(alb.artist_id, alb.artists);
-    }
-  });
 
   els.btnAlbumPlay.addEventListener("click", () => {
     const alb = state.currentAlbumPage && (state.currentAlbumPage.album || state.currentAlbumPage);
@@ -3201,7 +3227,8 @@
     state.ctxAnchor = opts.anchor || null;
     state.ctxTarget = { track, opts };
     els.ctxTrackTitle.textContent = track.title || "Трек";
-    els.ctxTrackArtist.textContent = track.artists || "Исполнитель";
+    renderCredits(els.ctxTrackArtist, track);
+    els.ctxAddQueue.hidden = els.ctxPlayNext.hidden = isRadio();
     els.ctxToggleLike.textContent = state.likedIds.has(track.id)
       ? "Убрать из Мне нравится"
       : "Добавить в Мне нравится";
@@ -3415,6 +3442,7 @@
         (axis === "diversity" && val === state.activeWaveDiversity) ||
         (axis === "language" && val === state.activeWaveLanguage);
       c.classList.toggle("is-active", match);
+      c.setAttribute("aria-pressed", String(match));
     });
     const isDefault =
       state.activeMood === "all" &&
@@ -3436,10 +3464,26 @@
     applyWaveSettings();
   });
 
+  let lastTune = ["all", "default", "any"];
+  function finishTuning(failed = false) {
+    state.loadingWave = state.tuning = false;
+    if (failed) [state.activeMood, state.activeWaveDiversity, state.activeWaveLanguage] = lastTune;
+    else lastTune = [state.activeMood, state.activeWaveDiversity, state.activeWaveLanguage];
+    els.waveSettingChips.forEach(c => c.disabled = false);
+    els.btnResetWaveTune.disabled = false;
+    syncWaveChipStates();
+    updateWaveSubline();
+    renderWave();
+  }
+
   function applyWaveSettings() {
+    if (state.tuning) return;
+    els.btnResetWaveTune.disabled = true;
     syncWaveChipStates();
     updateWaveSubline();
     state.loadingWave = true;
+    state.tuning = true;
+    els.waveSettingChips.forEach(c => c.disabled = true);
     renderWave();
     sendIpc({
       cmd: "set_wave_settings",
@@ -3479,10 +3523,16 @@
     if (state.isLoadingTrack) return;
     if (state.currentTrack && state.isLoaded) {
       sendIpc({ cmd: "toggle_play" });
+    } else if (!state.waveTracks.length && !state.loadingWave) {
+      refreshWaveQueue();
     } else if (state.waveTracks.length > 0) {
       sendIpc({ cmd: "play_queue", tracks: state.waveTracks, index: 0, source: "wave" });
     }
   }
+
+  document.getElementById("start-my-wave").onclick = () => {
+    if (!state.tuning) applyWaveSettings();
+  };
 
   els.btnWavePlay.addEventListener("click", playOrToggleWave);
   els.btnWavePrev.addEventListener("click", () => {
@@ -3699,8 +3749,9 @@
       return alb ? alb.title : "Альбом";
     }
     if (src === "artist") {
-      return state.currentArtistPage ? "Волна · " + state.currentArtistPage.artist.name : "Волна по артисту";
+      return "Треки исполнителя";
     }
+    if (src.startsWith("artist:")) return "Волна по исполнителю";
     if (src === "search") return "Результаты поиска";
     if (src.startsWith("track:")) {
       return "Волна по треку";
@@ -3713,7 +3764,87 @@
     return "Очередь воспроизведения";
   }
 
+  function isRadio() {
+    const source = state.queueSource;
+    return source === "wave" || /^(artist|track|station):/.test(source);
+  }
+
+  function updateFocusSource() {
+    const radio = isRadio();
+    els.btnFocusTabQueue.textContent = radio ? "Моя волна" : "Очередь";
+    document.getElementById("focus-scope").hidden = !radio;
+    document.getElementById("focus-track-list").hidden = radio;
+    syncScope();
+  }
+
+  // At most one frame in flight. All points come from the Rust output mixer.
+  let scopeRequest = 0;
+  let scopeFrame = 0;
+  function activeScope() {
+    if (document.hidden || els.appView.hidden) return null;
+    if (state.focusOpen) {
+      return state.focusTab === "queue" && isRadio() ? document.getElementById("focus-scope") : null;
+    }
+    return els.tabWave.hidden ? null : document.getElementById("wave-scope");
+  }
+
+  function drawScope(canvas, samples) {
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+    if (!width || !height) return;
+    const scale = window.devicePixelRatio || 1;
+    const w = Math.round(width * scale), h = Math.round(height * scale);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    ctx.strokeStyle = "#fff";
+    ctx.lineWidth = 1.15;
+    ctx.lineJoin = "round";
+    ctx.beginPath();
+    if (samples?.length > 1) {
+      samples.forEach((value, i) => {
+        const x = width * i / (samples.length - 1);
+        const y = height * (0.5 - 0.47 * value / 32768);
+        if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+      });
+    } else {
+      ctx.moveTo(0, height / 2);
+      ctx.lineTo(width, height / 2);
+    }
+    ctx.stroke();
+  }
+
+  function syncScope() {
+    const canvas = activeScope();
+    if (!canvas) return;
+    if (!state.isLoaded || state.isPaused || !state.volume) {
+      drawScope(canvas, null);
+      return;
+    }
+    if (scopeFrame || (scopeRequest && performance.now() - scopeRequest < 250)) return;
+    scopeFrame = requestAnimationFrame(() => {
+      scopeFrame = 0;
+      if (!activeScope() || !state.isLoaded || state.isPaused || !state.volume) return;
+      scopeRequest = performance.now();
+      sendIpc({ cmd: "scope" });
+    });
+  }
+  window.addEventListener("resize", syncScope);
+  document.addEventListener("visibilitychange", syncScope);
+
   function renderFocusQueue() {
+    updateFocusSource();
+    const scroller = document.getElementById("focus-track-list");
+    scroller.onscroll = null;
+    if (isRadio()) {
+      els.focusQueuePrev.replaceChildren();
+      els.focusQueueCurrent.replaceChildren();
+      els.focusQueueNext.replaceChildren();
+      return;
+    }
     const q = state.queue.length > 0 ? state.queue : (state.currentTrack ? [state.currentTrack] : []);
     els.focusQueueSource.textContent = formatQueueSource(state.queueSource || (state.activeTab === "wave" ? "wave" : ""));
     els.focusQueuePrev.textContent = "";
@@ -3747,15 +3878,24 @@
 
     els.focusQueueCurrent.appendChild(buildTrackRow(q[curIdx], curIdx, q, "focus_queue"));
 
-    const nextEnd = Math.min(q.length, curIdx + 1 + 40);
+    const nextEnd = q.length;
     const hasNext = curIdx + 1 < q.length;
     els.focusQueueNextWrap.hidden = !hasNext;
     if (hasNext) {
-      const frag = document.createDocumentFragment();
-      for (let i = curIdx + 1; i < nextEnd; i++) {
-        frag.appendChild(buildTrackRow(q[i], i, q, "focus_queue"));
-      }
-      els.focusQueueNext.appendChild(frag);
+      let cursor = curIdx + 1;
+      const more = () => {
+        const frag = document.createDocumentFragment();
+        const end = Math.min(nextEnd, cursor + CHUNK_SIZE);
+        while (cursor < end) {
+          frag.appendChild(buildTrackRow(q[cursor], cursor, q, "focus_queue"));
+          cursor++;
+        }
+        els.focusQueueNext.appendChild(frag);
+        scroller.onscroll = cursor === nextEnd ? null : () => {
+          if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 250) more();
+        };
+      };
+      more();
     }
   }
 
@@ -4083,6 +4223,7 @@
   function setFocusTab(tab) {
     state.focusTab = tab === "lyrics" ? "lyrics" : "queue";
     const isQ = state.focusTab === "queue";
+    updateFocusSource();
     els.btnFocusTabQueue.classList.toggle("is-active", isQ);
     els.btnFocusTabQueue.setAttribute("aria-selected", isQ ? "true" : "false");
     els.btnFocusTabLyrics.classList.toggle("is-active", !isQ);
@@ -4103,6 +4244,7 @@
     els.focusOverlay.hidden = false;
     state.lyricsUserScrollUntil = 0;
     setFocusTab(preferredTab || state.focusTab || "queue");
+    document.getElementById("focus-track-list").scrollTop = 0;
   }
 
   function closeFocusOverlay() {
@@ -4110,6 +4252,7 @@
     stopLyricsRaf();
     state.focusOpen = false;
     els.focusOverlay.hidden = true;
+    syncScope();
     if (state.inlineWaveLyrics && state.activeTab === "wave" && state.isLoaded && !state.isPaused) {
       startLyricsRaf();
     }
@@ -4357,17 +4500,17 @@
     });
   });
 
-  [els.btnWaveClearUpcoming, els.btnFocusClearUpcoming].filter(Boolean).forEach((btn) => {
-    btn.addEventListener("click", () => {
-      sendIpc({ cmd: "queue_clear_upcoming" });
-    });
-  });
+  els.btnFocusClearUpcoming.addEventListener("click", () => sendIpc({ cmd: "queue_clear_upcoming" }));
 
   if (els.waveInlineLyric) {
     els.waveInlineLyric.addEventListener("click", () => openFocusOverlay("lyrics"));
   }
 
   els.btnFocusDock.addEventListener("click", () => openFocusOverlay("queue"));
+  document.getElementById("btn-wave-expand").onclick = () => {
+    closeWavePopovers();
+    openFocusOverlay("queue");
+  };
   els.dockThumb.addEventListener("click", () => openFocusOverlay("queue"));
   els.btnDockLyrics.addEventListener("click", () => openFocusOverlay("lyrics"));
   els.btnWaveLyrics.addEventListener("click", () => openFocusOverlay("lyrics"));
@@ -4383,12 +4526,6 @@
   els.btnFocusPrev.addEventListener("click", () => sendIpc({ cmd: "prev_track" }));
   els.btnFocusShuffle.addEventListener("click", () => sendIpc({ cmd: "toggle_shuffle" }));
   els.btnFocusRepeat.addEventListener("click", () => sendIpc({ cmd: "cycle_repeat" }));
-  els.btnFocusArtist.addEventListener("click", () => {
-    const tr = state.currentTrack;
-    if (tr && tr.artist_id) {
-      openArtistPage(tr.artist_id, tr.artists);
-    }
-  });
 
   ["wheel", "touchstart", "pointerdown"].forEach((evt) => {
     els.focusLyricsScroll.addEventListener(
@@ -4409,20 +4546,44 @@
   );
 
   function bindSeek(rangeEl) {
-    rangeEl.addEventListener("input", () => {
-      state.isSeeking = true;
-      state.positionSecs = parseFloat(rangeEl.value) || 0;
-      state.posAnchorSecs = state.positionSecs;
+    const tip = document.createElement("output");
+    tip.className = "seek-tip";
+    tip.hidden = true;
+    tip.setAttribute("aria-hidden", "true");
+    rangeEl.parentElement.append(tip);
+    rangeEl.step = "0.01";
+    let lastSent = -1;
+    let lastTime = -Infinity;
+    function preview(event) {
+      if (!state.currentTrack) return;
+      const rect = rangeEl.getBoundingClientRect();
+      const p = Math.min(1, Math.max(0, (event.clientX - rect.left - 4) / Math.max(1, rect.width - 8)));
+      tip.value = formatTime(p * Number(rangeEl.max));
+      tip.style.left = (4 + p * (rect.width - 8)) + "px";
+      tip.hidden = false;
+    }
+    rangeEl.addEventListener("pointermove", preview);
+    rangeEl.addEventListener("pointerdown", preview);
+    rangeEl.addEventListener("pointerleave", () => tip.hidden = true);
+    function seek(final) {
+      if (!state.currentTrack) return;
+      const secs = rangeEl.valueAsNumber || 0;
+      state.isSeeking = !final;
+      state.positionSecs = state.posAnchorSecs = secs;
       state.posAnchorPerf = performance.now();
       updatePlaybackControlsUi();
-    });
-    rangeEl.addEventListener("change", () => {
-      const secs = parseFloat(rangeEl.value) || 0;
-      state.isSeeking = false;
-      state.positionSecs = secs;
-      state.posAnchorSecs = secs;
-      state.posAnchorPerf = performance.now();
-      sendIpc({ cmd: "seek", secs });
+      if (lastSent !== secs && (final || performance.now() - lastTime >= 45)) {
+        lastSent = secs;
+        lastTime = performance.now();
+        sendIpc({ cmd: "seek", secs });
+      }
+      if (final) { lastSent = -1; lastTime = -Infinity; }
+    }
+    rangeEl.addEventListener("input", () => seek(false));
+    rangeEl.addEventListener("change", () => seek(true));
+    rangeEl.addEventListener("pointercancel", () => { tip.hidden = true; seek(true); });
+    rangeEl.addEventListener("pointerup", () => {
+      if (state.isSeeking) requestAnimationFrame(() => { if (state.isSeeking) seek(true); });
     });
   }
   bindSeek(els.seekRange);
@@ -4509,6 +4670,7 @@
       if (!els.waveQueueDrawer.hidden) {
         els.waveQueueDrawer.hidden = true;
         els.btnWaveQueue.classList.remove("is-active");
+        els.btnWaveQueue.setAttribute("aria-expanded", "false");
         return;
       }
     }
@@ -4565,6 +4727,13 @@
     if (!ev || !ev.type) return;
 
     switch (ev.type) {
+      case "scope": {
+        scopeRequest = 0;
+        const canvas = activeScope();
+        if (canvas && state.isLoaded && !state.isPaused && state.volume) drawScope(canvas, ev.samples);
+        syncScope();
+        break;
+      }
       case "ready":
         if (ev.version) {
           state.appVersion = ev.version;
@@ -4652,6 +4821,13 @@
         state.queueIndex = -1;
         state.queueSource = "";
         state.lyricsCache.clear();
+        state.waveTracks = [];
+        state.activeMood = "all";
+        state.activeWaveDiversity = "default";
+        state.activeWaveLanguage = "any";
+        finishTuning();
+        updateWaveSubline();
+        setBrowserPending(false);
         state.lastCollectionRefreshAt = 0;
         state.isLoaded = false;
         state.isPaused = true;
@@ -4663,6 +4839,8 @@
         break;
 
       case "logged_in": {
+        setBrowserPending(false);
+        els.tokenInput.value = "";
         state.account = ev.account;
         els.authView.hidden = true;
         els.appView.hidden = false;
@@ -4687,10 +4865,7 @@
       case "login_error":
         els.btnTokenSubmit.disabled = false;
         setAuthStatus(ev.message || "", Boolean(ev.message));
-        if (ev.message && ev.message.includes("браузере") && els.tokenForm.hidden) {
-          els.tokenForm.hidden = false;
-          els.btnToggleToken.setAttribute("aria-expanded", "true");
-        }
+        setBrowserPending(false);
         break;
 
       case "home_feed":
@@ -4813,21 +4988,7 @@
         break;
 
       case "wave_tracks":
-        if (ev.append) {
-          const prevLen = state.waveTracks.length;
-          const added = ev.tracks || [];
-          state.waveTracks.push(...added);
-          if (state.activeTab === "wave" && !els.waveListWrap.hidden) {
-            const frag = document.createDocumentFragment();
-            for (let i = 0; i < added.length; i++) {
-              frag.appendChild(buildTrackRow(added[i], prevLen + i, state.waveTracks, "wave"));
-            }
-            els.waveTracks.appendChild(frag);
-          } else {
-            state.dirty.wave = true;
-          }
-          updateWaveSubline();
-        } else {
+        {
           state.waveTracks = ev.tracks || [];
           state.loadingWave = false;
           if (state.activeTab === "wave") {
@@ -4838,8 +4999,7 @@
           updateWaveSubline();
           if (!state.currentTrack && state.waveTracks.length > 0) {
             const first = state.waveTracks[0];
-            els.waveHeading.textContent = first.artists || "Моя волна";
-            els.waveHeading.disabled = !first.artist_id;
+            renderCredits(els.waveHeading, first);
             els.waveCover.classList.toggle("is-clickable", Boolean(first.album_id));
             applyArtistBackdrop(first.artist_cover || null);
             setArtImage(els.waveCover, els.waveCoverFallback, first.cover_lg || first.cover_sm, 214);
@@ -4869,6 +5029,11 @@
         state.queue = ev.tracks || [];
         state.queueIndex = typeof ev.index === "number" ? ev.index : -1;
         state.queueSource = ev.source || "";
+        if (state.tuning && state.queueSource === "wave") {
+          state.waveTracks = state.queue;
+          finishTuning();
+        }
+        if (state.focusOpen) updateFocusSource();
         updateWaveSubline();
         if (state.activeTab === "wave") {
           renderWave();
@@ -4935,6 +5100,7 @@
         break;
 
       case "now_playing":
+        if (state.currentTrack?.id !== ev.track?.id) state.isSeeking = false;
         state.currentTrack = ev.track;
         if (typeof ev.index === "number") {
           state.queueIndex = ev.index;
@@ -5002,6 +5168,17 @@
         }
         break;
 
+      case "releases": {
+        const top = state.entityHistory.at(-1);
+        if (!ev.error) discographies.set(ev.artist_id, ev.albums || []);
+        if (state.showingEntity && top?.kind === "releases" && top.id === ev.artist_id) {
+          if (ev.error) {
+            document.getElementById("releases-status").textContent = "Не удалось загрузить дискографию.";
+            document.getElementById("releases-retry").hidden = false;
+          } else openReleases(top.id, top.name, false);
+        }
+        break;
+      }
       case "artist_page":
         if (ev.artist) {
           state.artistPageCache.set(ev.artist.id, { artist: ev.artist, liked: Boolean(ev.liked) });
@@ -5056,6 +5233,7 @@
         break;
 
       case "error":
+        if (state.tuning && /волны|волна/i.test(ev.message)) finishTuning(true);
         state.loadingWave = false;
         state.loadingHome = false;
         state.loadingLikes = false;

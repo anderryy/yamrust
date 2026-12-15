@@ -1,21 +1,22 @@
 param(
-  [string]$OutFile = "d:\yamrust\target\release\yamrust_payload.bin"
+  [string]$OutFile = (Join-Path $PSScriptRoot "..\target\release\yamrust_payload.bin")
 )
 
 $ErrorActionPreference = "Stop"
 
+$root = Split-Path -Parent $PSScriptRoot
 $files = @(
-  @{ Src = "d:\yamrust\target\release\yamrust.exe"; Rel = "yamrust.exe" },
-  @{ Src = "d:\yamrust\ui\index.html"; Rel = "ui/index.html" },
-  @{ Src = "d:\yamrust\ui\tokens.css"; Rel = "ui/tokens.css" },
-  @{ Src = "d:\yamrust\ui\base.css"; Rel = "ui/base.css" },
-  @{ Src = "d:\yamrust\ui\app.css"; Rel = "ui/app.css" },
-  @{ Src = "d:\yamrust\ui\app.js"; Rel = "ui/app.js" },
-  @{ Src = "d:\yamrust\assets\icon.ico"; Rel = "assets/icon.ico" },
-  @{ Src = "d:\yamrust\assets\icon_64.png"; Rel = "assets/icon_64.png" },
-  @{ Src = "d:\yamrust\assets\icon_64.rgba"; Rel = "assets/icon_64.rgba" },
-  @{ Src = "d:\yamrust\assets\icon_256.png"; Rel = "assets/icon_256.png" },
-  @{ Src = "d:\yamrust\assets\logo.svg"; Rel = "assets/logo.svg" }
+  @{ Src = "$root\target\release\yamrust.exe"; Rel = "yamrust.exe" },
+  @{ Src = "$root\ui\index.html"; Rel = "ui/index.html" },
+  @{ Src = "$root\ui\tokens.css"; Rel = "ui/tokens.css" },
+  @{ Src = "$root\ui\base.css"; Rel = "ui/base.css" },
+  @{ Src = "$root\ui\app.css"; Rel = "ui/app.css" },
+  @{ Src = "$root\ui\app.js"; Rel = "ui/app.js" },
+  @{ Src = "$root\assets\icon.ico"; Rel = "assets/icon.ico" },
+  @{ Src = "$root\assets\icon_64.png"; Rel = "assets/icon_64.png" },
+  @{ Src = "$root\assets\icon_64.rgba"; Rel = "assets/icon_64.rgba" },
+  @{ Src = "$root\assets\icon_256.png"; Rel = "assets/icon_256.png" },
+  @{ Src = "$root\assets\logo.svg"; Rel = "assets/logo.svg" }
 )
 
 $rawStream = [System.IO.MemoryStream]::new()
