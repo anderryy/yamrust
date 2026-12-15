@@ -136,6 +136,7 @@
               <span id="account-name" class="user-island__name">Аккаунт</span>
               <span id="account-plus-badge" class="plus-badge" hidden>+ Плюс</span>
             </span>
+            <span id="user-sleep-pill" class="user-sleep-pill num" hidden title="Таймер сна активен"></span>
           </button>
           <div id="user-popover" class="user-popover glass-pill" role="menu" hidden>
             <div class="user-popover__profile">
@@ -148,6 +149,20 @@
                 <span id="popover-plan" class="user-popover__plan">Базовый доступ</span>
               </div>
             </div>
+            <div class="user-popover__sleep">
+              <div class="user-popover__sleep-head">
+                <span class="user-popover__sleep-label">Таймер сна</span>
+                <span id="sleep-timer-badge" class="user-popover__sleep-val num" hidden></span>
+              </div>
+              <div class="sleep-chips" role="group" aria-label="Таймер сна">
+                <button type="button" class="sleep-chip is-active" data-sleep-mode="off">Выкл</button>
+                <button type="button" class="sleep-chip" data-sleep-mode="15">15 м</button>
+                <button type="button" class="sleep-chip" data-sleep-mode="30">30 м</button>
+                <button type="button" class="sleep-chip" data-sleep-mode="60">60 м</button>
+                <button type="button" class="sleep-chip" data-sleep-mode="end_of_track">Трек</button>
+              </div>
+            </div>
+            <button id="btn-open-settings" type="button" class="btn btn--glass btn--sm user-popover__action" role="menuitem">Настройки</button>
             <button id="btn-logout" type="button" class="btn btn--ghost btn--sm user-popover__logout" role="menuitem">Выйти из аккаунта</button>
           </div>
         </div>
@@ -244,9 +259,8 @@
 
               <button id="btn-wave-dislike" type="button" class="glass-circle" aria-label="Не нравится — пропустить трек" disabled>
                 <svg width="21" height="21" viewBox="0 0 24 24" aria-hidden="true">
-                  <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12.5 15.2V5.5l6-1.4v3.4"/>
-                  <circle cx="9.8" cy="15.8" r="2.6" fill="none" stroke="currentColor" stroke-width="2"/>
-                  <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M4.5 4.5l15 15"/>
+                  <path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 20.1C12 20.1 3.2 14.6 3.2 8.7 3.2 5.95 5.35 3.9 7.95 3.9c1.55 0 2.98.78 4.05 2.02C13.07 4.68 14.5 3.9 16.05 3.9c2.6 0 4.75 2.05 4.75 4.8 0 5.9-8.8 11.4-8.8 11.4z"/>
+                  <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M4.2 4.2l15.6 15.6"/>
                 </svg>
               </button>
             </div>
@@ -363,6 +377,7 @@
           </div>
 
           <p id="wave-subline" class="wave-subline" hidden></p>
+          <button id="wave-inline-lyric" type="button" class="wave-inline-lyric" hidden aria-label="Открыть полный текст песни"></button>
         </div>
 
       <!-- Left-side Wave Tune Drawer -->
@@ -415,6 +430,7 @@
         <div class="queue-drawer__head">
           <h2>Далее в потоке</h2>
           <div class="queue-drawer__actions">
+            <button id="btn-wave-clear-upcoming" type="button" class="btn btn--ghost btn--sm" hidden>Очистить</button>
             <button id="btn-refresh-wave" type="button" class="btn btn--glass btn--sm">Обновить</button>
             <button id="btn-close-queue" type="button" class="icon-btn" aria-label="Закрыть очередь">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -1078,9 +1094,8 @@
         </div>
         <button id="btn-dock-dislike" type="button" class="icon-btn icon-btn--quiet" aria-label="Не нравится" disabled>
           <svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true">
-            <path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12.5 15.2V5.5l6-1.4v3.4"/>
-            <circle cx="9.8" cy="15.8" r="2.6" fill="none" stroke="currentColor" stroke-width="2"/>
-            <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M4.5 4.5l15 15"/>
+            <path fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" d="M12 20.1C12 20.1 3.2 14.6 3.2 8.7 3.2 5.95 5.35 3.9 7.95 3.9c1.55 0 2.98.78 4.05 2.02C13.07 4.68 14.5 3.9 16.05 3.9c2.6 0 4.75 2.05 4.75 4.8 0 5.9-8.8 11.4-8.8 11.4z"/>
+            <path fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" d="M4.2 4.2l15.6 15.6"/>
           </svg>
         </button>
         <button id="btn-dock-like" type="button" class="icon-btn like-btn" aria-label="Добавить в Мне нравится" aria-pressed="false" disabled>
@@ -1288,7 +1303,10 @@
               <div id="focus-queue-current" class="focus-queue-list tracks-list tracks-list--compact" role="list"></div>
 
               <div id="focus-queue-next-wrap" class="focus-queue-group" hidden>
-                <h3 class="focus-queue-subheading">Далее в очереди</h3>
+                <div class="focus-queue-next-head">
+                  <h3 class="focus-queue-subheading">Далее в очереди</h3>
+                  <button id="btn-focus-clear-upcoming" type="button" class="btn btn--ghost btn--sm">Очистить</button>
+                </div>
                 <div id="focus-queue-next" class="focus-queue-list tracks-list tracks-list--compact" role="list"></div>
               </div>
 
@@ -1313,6 +1331,9 @@
             </div>
 
             <div id="focus-lyrics-scroll" class="focus-lyrics-scroll" hidden>
+              <div class="focus-lyrics-toolbar">
+                <button id="btn-copy-lyrics" type="button" class="btn btn--glass btn--sm">Копировать текст</button>
+              </div>
               <div id="focus-lyrics-lines" class="focus-lyrics-lines"></div>
               <p id="focus-lyrics-credits" class="focus-lyrics-credits" hidden></p>
             </div>
@@ -1330,6 +1351,7 @@
       <div class="ctx-menu__items">
         <button id="ctx-play-next" type="button" class="ctx-menu__item" role="menuitem">Играть следующим</button>
         <button id="ctx-add-queue" type="button" class="ctx-menu__item" role="menuitem">Добавить в очередь</button>
+        <button id="ctx-track-wave" type="button" class="ctx-menu__item" role="menuitem">Волна по этому треку</button>
         <button id="ctx-toggle-like" type="button" class="ctx-menu__item" role="menuitem">Мне нравится</button>
         <button id="ctx-open-artist" type="button" class="ctx-menu__item" role="menuitem" hidden>Перейти к исполнителю</button>
         <button id="ctx-open-album" type="button" class="ctx-menu__item" role="menuitem" hidden>Перейти к альбому</button>
@@ -1337,9 +1359,204 @@
       </div>
       <div id="ctx-playlists-wrap" class="ctx-menu__playlists">
         <span class="ctx-menu__section-label">Добавить в плейлист</span>
+        <input id="ctx-playlist-filter" type="search" class="ctx-menu__filter" placeholder="Фильтр плейлистов…" autocomplete="off" hidden>
         <div id="ctx-playlists-list" class="ctx-menu__pl-list"></div>
       </div>
     </div>
+
+    <!-- SETTINGS WORKSPACE -->
+    <section id="settings-modal" class="settings-screen" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title" hidden>
+      <div class="settings-shell">
+        <header class="settings-head">
+          <div class="settings-head__title">
+            <h2 id="settings-modal-title">Настройки</h2>
+            <p class="settings-head__sub">Звук, внешний вид и системные интеграции</p>
+          </div>
+          <button id="btn-close-settings" type="button" class="btn btn--glass btn--sm">← Назад</button>
+        </header>
+
+        <div class="settings-tabs glass-pill" role="tablist" aria-label="Разделы настроек">
+          <button type="button" class="settings-tab is-active" role="tab" aria-selected="true" data-settings-tab="sound">Звук</button>
+          <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="eq">Эквалайзер</button>
+          <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="system">Система</button>
+          <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="keys">Клавиши</button>
+        </div>
+
+        <div class="settings-card-wrap glass-pill">
+          <div id="settings-pane-sound" class="settings-pane">
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Плавный переход (Crossfade)</span>
+                <span class="settings-row__desc">Наложение концовки трека на начало следующего</span>
+              </div>
+              <div class="settings-seg" role="group" aria-label="Плавный переход">
+                <button type="button" class="settings-seg__btn" data-crossfade="0">Выкл</button>
+                <button type="button" class="settings-seg__btn is-active" data-crossfade="2">2 с</button>
+                <button type="button" class="settings-seg__btn" data-crossfade="3">3 с</button>
+                <button type="button" class="settings-seg__btn" data-crossfade="5">5 с</button>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Скорость воспроизведения</span>
+                <span class="settings-row__desc">Темп с сохранением синхронизации таймлайна</span>
+              </div>
+              <div class="settings-seg" role="group" aria-label="Скорость воспроизведения">
+                <button type="button" class="settings-seg__btn" data-speed="0.85">0.85x</button>
+                <button type="button" class="settings-seg__btn is-active" data-speed="1">1x</button>
+                <button type="button" class="settings-seg__btn" data-speed="1.15">1.15x</button>
+                <button type="button" class="settings-seg__btn" data-speed="1.25">1.25x</button>
+              </div>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Выравнивание громкости</span>
+                <span class="settings-row__desc">Сглаживает перепады уровня между разными треками</span>
+              </div>
+              <button id="set-normalize-volume" type="button" class="settings-switch" role="switch" aria-checked="false" aria-label="Выравнивание громкости"></button>
+            </div>
+          </div>
+
+          <div id="settings-pane-eq" class="settings-pane" hidden>
+            <div class="settings-eq-bar">
+              <div class="eq-presets" role="group" aria-label="Пресеты эквалайзера">
+                <button type="button" class="eq-preset-chip is-active" data-eq-preset="flat">Ровный</button>
+                <button type="button" class="eq-preset-chip" data-eq-preset="bass">Бас</button>
+                <button type="button" class="eq-preset-chip" data-eq-preset="club">Клуб</button>
+                <button type="button" class="eq-preset-chip" data-eq-preset="vocal">Вокал</button>
+                <button type="button" class="eq-preset-chip" data-eq-preset="rock">Рок</button>
+              </div>
+              <button id="btn-eq-reset" type="button" class="btn btn--ghost btn--sm">Сбросить</button>
+            </div>
+
+            <div class="eq-bay">
+              <div class="eq-scale num" aria-hidden="true">
+                <span>+9 дБ</span>
+                <span>0 дБ</span>
+                <span>-9 дБ</span>
+              </div>
+              <div class="eq-sliders">
+                <div class="eq-band">
+                  <span id="eq-val-0" class="eq-band__val num">0 дБ</span>
+                  <div class="eq-track">
+                    <span class="eq-track__zero" aria-hidden="true"></span>
+                    <span id="eq-fill-0" class="eq-track__fill" aria-hidden="true"></span>
+                    <span id="eq-thumb-0" class="eq-track__thumb" aria-hidden="true"></span>
+                    <input type="range" min="-9" max="9" step="1" value="0" class="eq-band__range" data-eq-band="0" aria-label="60 Гц">
+                  </div>
+                  <span class="eq-band__freq num">60 Гц</span>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-1" class="eq-band__val num">0 дБ</span>
+                  <div class="eq-track">
+                    <span class="eq-track__zero" aria-hidden="true"></span>
+                    <span id="eq-fill-1" class="eq-track__fill" aria-hidden="true"></span>
+                    <span id="eq-thumb-1" class="eq-track__thumb" aria-hidden="true"></span>
+                    <input type="range" min="-9" max="9" step="1" value="0" class="eq-band__range" data-eq-band="1" aria-label="230 Гц">
+                  </div>
+                  <span class="eq-band__freq num">230 Гц</span>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-2" class="eq-band__val num">0 дБ</span>
+                  <div class="eq-track">
+                    <span class="eq-track__zero" aria-hidden="true"></span>
+                    <span id="eq-fill-2" class="eq-track__fill" aria-hidden="true"></span>
+                    <span id="eq-thumb-2" class="eq-track__thumb" aria-hidden="true"></span>
+                    <input type="range" min="-9" max="9" step="1" value="0" class="eq-band__range" data-eq-band="2" aria-label="910 Гц">
+                  </div>
+                  <span class="eq-band__freq num">910 Гц</span>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-3" class="eq-band__val num">0 дБ</span>
+                  <div class="eq-track">
+                    <span class="eq-track__zero" aria-hidden="true"></span>
+                    <span id="eq-fill-3" class="eq-track__fill" aria-hidden="true"></span>
+                    <span id="eq-thumb-3" class="eq-track__thumb" aria-hidden="true"></span>
+                    <input type="range" min="-9" max="9" step="1" value="0" class="eq-band__range" data-eq-band="3" aria-label="3.6 кГц">
+                  </div>
+                  <span class="eq-band__freq num">3.6 кГц</span>
+                </div>
+                <div class="eq-band">
+                  <span id="eq-val-4" class="eq-band__val num">0 дБ</span>
+                  <div class="eq-track">
+                    <span class="eq-track__zero" aria-hidden="true"></span>
+                    <span id="eq-fill-4" class="eq-track__fill" aria-hidden="true"></span>
+                    <span id="eq-thumb-4" class="eq-track__thumb" aria-hidden="true"></span>
+                    <input type="range" min="-9" max="9" step="1" value="0" class="eq-band__range" data-eq-band="4" aria-label="14 кГц">
+                  </div>
+                  <span class="eq-band__freq num">14 кГц</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="settings-pane-system" class="settings-pane" hidden>
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Discord Rich Presence</span>
+                <span class="settings-row__desc">Показывать текущий трек и обложку в статусе Discord</span>
+              </div>
+              <button id="set-discord-rpc" type="button" class="settings-switch" role="switch" aria-checked="true" aria-label="Discord Rich Presence"></button>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Сворачивать в трей при закрытии</span>
+                <span class="settings-row__desc">Скрывает окно в системный трей без остановки музыки</span>
+              </div>
+              <button id="set-minimize-tray" type="button" class="settings-switch" role="switch" aria-checked="false" aria-label="Сворачивать в трей при закрытии"></button>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Запускать вместе с Windows</span>
+                <span class="settings-row__desc">Автоматический старт при входе в систему</span>
+              </div>
+              <button id="set-autostart" type="button" class="settings-switch" role="switch" aria-checked="false" aria-label="Запускать вместе с Windows"></button>
+            </div>
+
+            <div class="settings-row">
+              <div class="settings-row__meta">
+                <span class="settings-row__title">Строка текста на «Моей волне»</span>
+                <span class="settings-row__desc">Живая строчка песни под капсулой трека</span>
+              </div>
+              <button id="set-inline-lyrics" type="button" class="settings-switch" role="switch" aria-checked="false" aria-label="Строка текста на Моей волне"></button>
+            </div>
+          </div>
+
+          <div id="settings-pane-keys" class="settings-pane" hidden>
+            <div class="shortcuts-list">
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Воспроизведение и пауза</span>
+                <kbd class="shortcut-key">Space</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Перемотка на 5 секунд</span>
+                <kbd class="shortcut-key">← / →</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Предыдущий / следующий трек</span>
+                <kbd class="shortcut-key">Ctrl + ← / →</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Полноэкранный плеер и текст</span>
+                <kbd class="shortcut-key">F</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Лайк текущего трека</span>
+                <kbd class="shortcut-key">L</kbd>
+              </div>
+              <div class="shortcut-row">
+                <span class="shortcut-row__label">Быстрый переход к поиску</span>
+                <kbd class="shortcut-key">/</kbd>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
 
     <!-- PLAYLIST MODAL (CREATE / RENAME) -->
     <div id="playlist-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pl-modal-title" hidden>

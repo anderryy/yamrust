@@ -23,6 +23,9 @@ fn main() {
         if std::path::Path::new("assets/icon.ico").exists() {
             let mut res = winresource::WindowsResource::new();
             res.set_icon("assets/icon.ico");
+            res.set("ProductName", "YamRust");
+            res.set("FileDescription", "YamRust");
+            res.set("CompanyName", "anderryy");
             let _ = res.compile();
         }
     }

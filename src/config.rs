@@ -2,10 +2,43 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
 
+fn default_volume() -> f32 {
+    0.8
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_crossfade() -> f32 {
+    2.0
+}
+
+fn default_speed() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
     pub token: Option<String>,
+    #[serde(default = "default_volume")]
     pub volume: f32,
+    #[serde(default)]
+    pub minimize_to_tray: bool,
+    #[serde(default = "default_true")]
+    pub discord_rpc: bool,
+    #[serde(default = "default_crossfade")]
+    pub crossfade_secs: f32,
+    #[serde(default)]
+    pub normalize_volume: bool,
+    #[serde(default)]
+    pub inline_wave_lyrics: bool,
+    #[serde(default)]
+    pub eq_bands: [f32; 5],
+    #[serde(default = "default_speed")]
+    pub playback_speed: f32,
+    #[serde(default)]
+    pub autostart: bool,
 }
 
 impl Default for AppConfig {
@@ -13,6 +46,14 @@ impl Default for AppConfig {
         Self {
             token: None,
             volume: 0.8,
+            minimize_to_tray: false,
+            discord_rpc: true,
+            crossfade_secs: 2.0,
+            normalize_volume: false,
+            inline_wave_lyrics: false,
+            eq_bands: [0.0; 5],
+            playback_speed: 1.0,
+            autostart: false,
         }
     }
 }

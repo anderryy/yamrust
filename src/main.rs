@@ -2,16 +2,24 @@
 
 mod api;
 mod config;
+mod discord;
 mod player;
+mod smtc;
+mod taskbar;
+mod tray;
 
 use api::{TrackView, YandexMusicClient};
 use config::{load_config, local_data_dir, save_config, AppConfig};
+use discord::{DiscordPresence, DiscordRpcClient};
 use player::AudioPlayer;
 use serde::{Deserialize, Serialize};
+use smtc::{SmtcAction, SmtcController};
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use taskbar::{TaskbarAction, TaskbarController};
+use tray::{TrayAction, TrayController};
 use tao::dpi::LogicalSize;
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
@@ -110,6 +118,18 @@ enum AppEvent {
     RollbackTrackLike(String, bool),
     RollbackArtistLike(String, bool),
     RollbackAlbumLike(String, bool),
+    Smtc(SmtcAction),
+    Taskbar(TaskbarAction),
+    Tray(TrayAction),
+    SleepTimerExpired,
+    SyncIntegrations {
+        track: Option<TrackView>,
+        is_playing: bool,
+        is_paused: bool,
+        is_liked: bool,
+        position_secs: f32,
+        metadata_changed: bool,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -133,6 +153,7 @@ enum IpcCommand {
     LoadAlbum { album_id: String },
     LoadHome,
     PlayArtistWave { artist_id: String },
+    PlayTrackWave { track_id: String },
     PlayStation { station_id: String },
     ToggleLikeArtist { artist_id: String },
     ToggleLikeAlbum { album_id: String },
@@ -148,6 +169,28 @@ enum IpcCommand {
     RemoveTrackFromPlaylist { kind: u64, index: usize },
     QueueInsertNext { track: TrackView },
     QueueAppend { track: TrackView },
+    QueueRemove { index: usize },
+    QueueMove { from: usize, to: usize },
+    QueueClearUpcoming,
+    UpdateSettings {
+        #[serde(default)]
+        minimize_to_tray: Option<bool>,
+        #[serde(default)]
+        discord_rpc: Option<bool>,
+        #[serde(default)]
+        crossfade_secs: Option<f32>,
+        #[serde(default)]
+        normalize_volume: Option<bool>,
+        #[serde(default)]
+        inline_wave_lyrics: Option<bool>,
+        #[serde(default)]
+        eq_bands: Option<[f32; 5]>,
+        #[serde(default)]
+        playback_speed: Option<f32>,
+        #[serde(default)]
+        autostart: Option<bool>,
+    },
+    SetSleepTimer { mode: String },
     LoadWave { append: bool },
     SetWaveMood { mood: String },
     SetWaveSettings {
@@ -209,6 +252,30 @@ enum UiOutEvent<'a> {
         shuffle: bool,
         repeat: RepeatMode,
         player_error: Option<&'a str>,
+        minimize_to_tray: bool,
+        discord_rpc: bool,
+        crossfade_secs: f32,
+        normalize_volume: bool,
+        inline_wave_lyrics: bool,
+        eq_bands: [f32; 5],
+        playback_speed: f32,
+        autostart: bool,
+        sleep_timer_mode: &'a str,
+        sleep_timer_remaining_secs: Option<u64>,
+    },
+    SettingsUpdated {
+        minimize_to_tray: bool,
+        discord_rpc: bool,
+        crossfade_secs: f32,
+        normalize_volume: bool,
+        inline_wave_lyrics: bool,
+        eq_bands: [f32; 5],
+        playback_speed: f32,
+        autostart: bool,
+    },
+    SleepTimerState {
+        mode: &'a str,
+        remaining_secs: Option<u64>,
     },
     WindowState {
         maximized: bool,
@@ -293,6 +360,7 @@ enum UiOutEvent<'a> {
         position_secs: f32,
         is_loaded: bool,
         is_paused: bool,
+        energy: f32,
     },
     ModesUpdated {
         shuffle: bool,
@@ -327,6 +395,13 @@ enum UiOutEvent<'a> {
     },
 }
 
+#[derive(Debug, Clone)]
+enum SleepTimerMode {
+    Off,
+    EndOfTrack,
+    Until(Instant),
+}
+
 struct AppState {
     rt: tokio::runtime::Runtime,
     proxy: EventLoopProxy<AppEvent>,
@@ -335,6 +410,7 @@ struct AppState {
     account: Option<api::AccountInfo>,
     player: Option<AudioPlayer>,
     player_error: Option<String>,
+    discord: DiscordRpcClient,
     liked_ids: HashSet<String>,
     liked_artist_ids: HashSet<String>,
     liked_album_ids: HashSet<String>,
@@ -348,6 +424,7 @@ struct AppState {
     prefetching_ids: HashSet<String>,
     shuffle: bool,
     repeat: RepeatMode,
+    sleep_timer: SleepTimerMode,
     rng_state: u64,
 }
 
@@ -413,6 +490,136 @@ impl AppState {
         });
     }
 
+    fn sleep_timer_snapshot(&self) -> (&'static str, Option<u64>) {
+        match self.sleep_timer {
+            SleepTimerMode::Off => ("off", None),
+            SleepTimerMode::EndOfTrack => ("end_of_track", None),
+            SleepTimerMode::Until(deadline) => {
+                let rem = deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                ("timer", Some(rem))
+            }
+        }
+    }
+
+    fn emit_sleep_timer(&self) {
+        let (mode, remaining_secs) = self.sleep_timer_snapshot();
+        self.emit(&UiOutEvent::SleepTimerState {
+            mode,
+            remaining_secs,
+        });
+    }
+
+    fn sync_presence(&self, metadata_changed: bool) {
+        let current = self.queue_index.and_then(|i| self.queue.get(i).cloned());
+        let audio = self
+            .player
+            .as_ref()
+            .map(|p| p.state())
+            .unwrap_or_default();
+        let is_playing = audio.is_loaded && !audio.is_paused;
+        let is_liked = current
+            .as_ref()
+            .map(|t| self.liked_ids.contains(&t.id))
+            .unwrap_or(false);
+
+        let presence = current.as_ref().map(|t| DiscordPresence {
+            title: t.title.clone(),
+            artist: if t.artists.is_empty() {
+                "Исполнитель".to_string()
+            } else {
+                t.artists.clone()
+            },
+            album: t.album.clone(),
+            cover_url: t.cover_lg.clone().or_else(|| t.cover_sm.clone()),
+            position_secs: audio.position_secs as f64,
+            duration_secs: t.duration_secs as f64,
+            is_playing,
+        });
+        self.discord.set_presence(presence);
+
+        let _ = self.proxy.send_event(AppEvent::SyncIntegrations {
+            track: current,
+            is_playing,
+            is_paused: audio.is_paused,
+            is_liked,
+            position_secs: audio.position_secs,
+            metadata_changed,
+        });
+    }
+
+    fn toggle_like_track(&mut self, track_id: String) {
+        let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
+            return;
+        };
+        let currently_liked = self.liked_ids.contains(&track_id);
+        let next_liked = !currently_liked;
+        if next_liked {
+            self.liked_ids.insert(track_id.clone());
+        } else {
+            self.liked_ids.remove(&track_id);
+        }
+        self.emit(&UiOutEvent::LikeToggled {
+            track_id: &track_id,
+            liked: next_liked,
+        });
+        self.sync_presence(false);
+
+        let proxy = self.proxy.clone();
+        self.rt.spawn(async move {
+            let res = if currently_liked {
+                client.unlike_track(acc.uid, &track_id).await
+            } else {
+                client.like_track(acc.uid, &track_id).await
+            };
+            if let Err(e) = res {
+                let _ = proxy.send_event(AppEvent::RollbackTrackLike(track_id, currently_liked));
+                let msg = format!("Не удалось обновить лайк: {e}");
+                if let Ok(json) = serde_json::to_string(&UiOutEvent::Error { message: &msg }) {
+                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                }
+            }
+        });
+    }
+
+    fn set_playback_paused(&mut self, should_pause: bool) {
+        if self.loading_track_id.is_some() {
+            return;
+        }
+        if let Some(ref p) = self.player {
+            let st = p.state();
+            if st.is_loaded {
+                if should_pause {
+                    if !st.is_paused {
+                        p.pause();
+                    }
+                } else if st.is_paused {
+                    p.resume();
+                }
+                let updated = p.state();
+                self.emit(&UiOutEvent::PlaybackTick {
+                    position_secs: updated.position_secs,
+                    is_loaded: updated.is_loaded,
+                    is_paused: updated.is_paused,
+                    energy: updated.energy,
+                });
+                self.sync_presence(false);
+            } else if !should_pause && !self.queue.is_empty() {
+                self.start_current_track();
+            }
+        }
+    }
+
+    fn toggle_playback(&mut self) {
+        let is_paused = self
+            .player
+            .as_ref()
+            .map(|p| p.state().is_paused)
+            .unwrap_or(true);
+        self.set_playback_paused(!is_paused);
+    }
+
     fn handle_ipc(&mut self, raw: &str) {
         let Ok(cmd) = serde_json::from_str::<IpcCommand>(raw) else {
             return;
@@ -426,6 +633,7 @@ impl AppState {
                     .as_deref()
                     .map(|t| !t.trim().is_empty())
                     .unwrap_or(false);
+                let (sleep_timer_mode, sleep_timer_remaining_secs) = self.sleep_timer_snapshot();
                 self.emit(&UiOutEvent::Ready {
                     version: APP_VERSION,
                     has_token,
@@ -433,6 +641,16 @@ impl AppState {
                     shuffle: self.shuffle,
                     repeat: self.repeat,
                     player_error: self.player_error.as_deref(),
+                    minimize_to_tray: self.config.minimize_to_tray,
+                    discord_rpc: self.config.discord_rpc,
+                    crossfade_secs: self.config.crossfade_secs,
+                    normalize_volume: self.config.normalize_volume,
+                    inline_wave_lyrics: self.config.inline_wave_lyrics,
+                    eq_bands: self.config.eq_bands,
+                    playback_speed: self.config.playback_speed,
+                    autostart: self.config.autostart,
+                    sleep_timer_mode,
+                    sleep_timer_remaining_secs,
                 });
                 if let Some(tok) = self.config.token.clone() {
                     if !tok.trim().is_empty() {
@@ -736,27 +954,7 @@ impl AppState {
                 });
             }
             IpcCommand::TogglePlay => {
-                if self.loading_track_id.is_some() {
-                    return;
-                }
-                if let Some(ref p) = self.player {
-                    let st = p.state();
-                    if st.is_loaded {
-                        if st.is_paused {
-                            p.resume();
-                        } else {
-                            p.pause();
-                        }
-                        let updated = p.state();
-                        self.emit(&UiOutEvent::PlaybackTick {
-                            position_secs: updated.position_secs,
-                            is_loaded: updated.is_loaded,
-                            is_paused: updated.is_paused,
-                        });
-                    } else if !self.queue.is_empty() {
-                        self.start_current_track();
-                    }
-                }
+                self.toggle_playback();
             }
             IpcCommand::NextTrack => {
                 self.next_track(false);
@@ -790,7 +988,9 @@ impl AppState {
                         position_secs: secs.max(0.0),
                         is_loaded: st.is_loaded,
                         is_paused: st.is_paused,
+                        energy: st.energy,
                     });
+                    self.sync_presence(false);
                 }
             }
             IpcCommand::SetVolume { vol } => {
@@ -802,38 +1002,7 @@ impl AppState {
                 save_config(&self.config);
             }
             IpcCommand::ToggleLike { track_id } => {
-                let (Some(client), Some(acc)) = (self.client.clone(), self.account.clone()) else {
-                    return;
-                };
-                let currently_liked = self.liked_ids.contains(&track_id);
-                let next_liked = !currently_liked;
-                if next_liked {
-                    self.liked_ids.insert(track_id.clone());
-                } else {
-                    self.liked_ids.remove(&track_id);
-                }
-                self.emit(&UiOutEvent::LikeToggled {
-                    track_id: &track_id,
-                    liked: next_liked,
-                });
-
-                let proxy = self.proxy.clone();
-                self.rt.spawn(async move {
-                    let res = if currently_liked {
-                        client.unlike_track(acc.uid, &track_id).await
-                    } else {
-                        client.like_track(acc.uid, &track_id).await
-                    };
-                    if let Err(e) = res {
-                        let _ = proxy.send_event(AppEvent::RollbackTrackLike(track_id, currently_liked));
-                        let msg = format!("Не удалось обновить лайк: {e}");
-                        if let Ok(json) =
-                            serde_json::to_string(&UiOutEvent::Error { message: &msg })
-                        {
-                            let _ = proxy.send_event(AppEvent::PushUi(json));
-                        }
-                    }
-                });
+                self.toggle_like_track(track_id);
             }
             IpcCommand::WaveDislike => {
                 let Some(idx) = self.queue_index else {
@@ -930,6 +1099,39 @@ impl AppState {
                         }
                         Err(e) => {
                             let msg = format!("Волна по артисту: {e}");
+                            if let Ok(json) =
+                                serde_json::to_string(&UiOutEvent::Error { message: &msg })
+                            {
+                                let _ = proxy.send_event(AppEvent::PushUi(json));
+                            }
+                        }
+                    }
+                });
+            }
+            IpcCommand::PlayTrackWave { track_id } => {
+                let Some(client) = self.client.clone() else {
+                    return;
+                };
+                let station = format!("track:{track_id}");
+                let proxy = self.proxy.clone();
+                self.rt.spawn(async move {
+                    match client.station_tracks(&station, None).await {
+                        Ok((batch_id, tracks)) => {
+                            let views: Vec<TrackView> =
+                                tracks.iter().map(api::Track::to_view).collect();
+                            if !views.is_empty() {
+                                if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
+                                    batch_id: &batch_id,
+                                    tracks: views.clone(),
+                                    append: false,
+                                }) {
+                                    let _ = proxy.send_event(AppEvent::PushUi(json));
+                                }
+                                let _ = proxy.send_event(AppEvent::StartCustomWave(station, views));
+                            }
+                        }
+                        Err(e) => {
+                            let msg = format!("Волна по треку: {e}");
                             if let Ok(json) =
                                 serde_json::to_string(&UiOutEvent::Error { message: &msg })
                             {
@@ -1282,6 +1484,142 @@ impl AppState {
                     self.queue.push(track);
                     self.emit_queue();
                 }
+            }
+            IpcCommand::QueueRemove { index } => {
+                if index >= self.queue.len() {
+                    return;
+                }
+                let removed_active = self.queue_index == Some(index);
+                self.queue.remove(index);
+                if self.queue.is_empty() {
+                    self.queue_index = None;
+                    if let Some(ref p) = self.player {
+                        p.stop();
+                    }
+                    self.emit_queue();
+                    self.sync_presence(true);
+                    return;
+                }
+                if let Some(cur) = self.queue_index {
+                    if index < cur {
+                        self.queue_index = Some(cur - 1);
+                    } else if cur >= self.queue.len() {
+                        self.queue_index = Some(self.queue.len() - 1);
+                    }
+                }
+                self.emit_queue();
+                if removed_active {
+                    self.start_current_track();
+                }
+            }
+            IpcCommand::QueueMove { from, to } => {
+                if from >= self.queue.len() || to >= self.queue.len() || from == to {
+                    return;
+                }
+                let item = self.queue.remove(from);
+                self.queue.insert(to, item);
+                if let Some(cur) = self.queue_index {
+                    let next_cur = if cur == from {
+                        to
+                    } else if from < cur && cur <= to {
+                        cur - 1
+                    } else if to <= cur && cur < from {
+                        cur + 1
+                    } else {
+                        cur
+                    };
+                    self.queue_index = Some(next_cur);
+                }
+                self.emit_queue();
+            }
+            IpcCommand::QueueClearUpcoming => {
+                if let Some(cur) = self.queue_index {
+                    if cur + 1 < self.queue.len() {
+                        self.queue.truncate(cur + 1);
+                        self.emit_queue();
+                    }
+                }
+            }
+            IpcCommand::UpdateSettings {
+                minimize_to_tray,
+                discord_rpc,
+                crossfade_secs,
+                normalize_volume,
+                inline_wave_lyrics,
+                eq_bands,
+                playback_speed,
+                autostart,
+            } => {
+                if let Some(v) = minimize_to_tray {
+                    self.config.minimize_to_tray = v;
+                }
+                if let Some(v) = discord_rpc {
+                    self.config.discord_rpc = v;
+                    self.discord.set_enabled(v, None);
+                    if v {
+                        self.sync_presence(false);
+                    }
+                }
+                if let Some(v) = crossfade_secs {
+                    let clamped = v.clamp(0.0, 8.0);
+                    self.config.crossfade_secs = clamped;
+                    if let Some(ref p) = self.player {
+                        p.set_crossfade(clamped);
+                    }
+                }
+                if let Some(v) = normalize_volume {
+                    self.config.normalize_volume = v;
+                    if let Some(ref p) = self.player {
+                        p.set_normalize(v);
+                    }
+                }
+                if let Some(v) = inline_wave_lyrics {
+                    self.config.inline_wave_lyrics = v;
+                }
+                if let Some(bands) = eq_bands {
+                    let clamped: [f32; 5] = bands.map(|db| db.clamp(-12.0, 12.0));
+                    self.config.eq_bands = clamped;
+                    if let Some(ref p) = self.player {
+                        p.set_eq_bands(clamped);
+                    }
+                }
+                if let Some(sp) = playback_speed {
+                    let clamped = sp.clamp(0.75, 1.5);
+                    self.config.playback_speed = clamped;
+                    if let Some(ref p) = self.player {
+                        p.set_speed(clamped);
+                    }
+                }
+                if let Some(v) = autostart {
+                    self.config.autostart = v;
+                    smtc::set_windows_autostart(v);
+                }
+                save_config(&self.config);
+                self.emit(&UiOutEvent::SettingsUpdated {
+                    minimize_to_tray: self.config.minimize_to_tray,
+                    discord_rpc: self.config.discord_rpc,
+                    crossfade_secs: self.config.crossfade_secs,
+                    normalize_volume: self.config.normalize_volume,
+                    inline_wave_lyrics: self.config.inline_wave_lyrics,
+                    eq_bands: self.config.eq_bands,
+                    playback_speed: self.config.playback_speed,
+                    autostart: self.config.autostart,
+                });
+            }
+            IpcCommand::SetSleepTimer { mode } => {
+                self.sleep_timer = match mode.as_str() {
+                    "end_of_track" => SleepTimerMode::EndOfTrack,
+                    "off" => SleepTimerMode::Off,
+                    other => {
+                        if let Ok(mins) = other.parse::<u64>() {
+                            let clamped = mins.clamp(1, 240);
+                            SleepTimerMode::Until(Instant::now() + Duration::from_secs(clamped * 60))
+                        } else {
+                            SleepTimerMode::Off
+                        }
+                    }
+                };
+                self.emit_sleep_timer();
             }
             IpcCommand::WinDrag => {
                 let _ = self.proxy.send_event(AppEvent::WinDrag);
@@ -1718,12 +2056,21 @@ impl AppState {
     }
 
     fn fetch_wave(&self, append: bool, queue_tail: Option<String>) {
+        self.fetch_station_wave("user:onyourwave".to_string(), append, queue_tail);
+    }
+
+    fn fetch_station_wave(&self, station_id: String, append: bool, queue_tail: Option<String>) {
         let Some(client) = self.client.clone() else {
             return;
         };
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
-            match client.wave_tracks(queue_tail.as_deref()).await {
+            let res = if station_id == "user:onyourwave" {
+                client.wave_tracks(queue_tail.as_deref()).await
+            } else {
+                client.station_tracks(&station_id, queue_tail.as_deref()).await
+            };
+            match res {
                 Ok((batch_id, tracks)) => {
                     let views: Vec<TrackView> = tracks.iter().map(api::Track::to_view).collect();
                     if let Ok(json) = serde_json::to_string(&UiOutEvent::WaveTracks {
@@ -1761,7 +2108,9 @@ impl AppState {
         self.play_generation += 1;
         let gen = self.play_generation;
 
-        if self.queue_source == "wave" && !self.wave_batch_id.is_empty() {
+        if (self.queue_source == "wave" || self.queue_source.starts_with("track:"))
+            && !self.wave_batch_id.is_empty()
+        {
             let c = Arc::clone(&client);
             let bid = self.wave_batch_id.clone();
             let track_id_fb = tid.clone();
@@ -1772,7 +2121,11 @@ impl AppState {
             });
             if idx + 2 >= self.queue.len() {
                 let tail = self.queue.last().map(|t| t.id.clone());
-                self.fetch_wave(true, tail);
+                if self.queue_source == "wave" {
+                    self.fetch_wave(true, tail);
+                } else {
+                    self.fetch_station_wave(self.queue_source.clone(), true, tail);
+                }
             }
         }
 
@@ -1798,7 +2151,7 @@ impl AppState {
             self.loading_track_id = None;
             let vol = self.config.volume;
             if let Some(ref p) = self.player {
-                p.play_bytes(cached_bytes, vol);
+                p.play_bytes_with_duration(cached_bytes, vol, track.duration_secs as f32);
             }
             self.emit(&UiOutEvent::NowPlaying {
                 track: &track,
@@ -1810,13 +2163,26 @@ impl AppState {
                 position_secs: 0.0,
                 is_loaded: true,
                 is_paused: false,
+                energy: 0.0,
             });
+            self.sync_presence(true);
             self.prefetch_next_track();
             return;
         }
 
-        if let Some(ref p) = self.player {
-            p.stop();
+        let keep_old_for_crossfade = self.config.crossfade_secs > 0.05
+            && self
+                .player
+                .as_ref()
+                .map(|p| {
+                    let s = p.state();
+                    s.is_loaded && !s.is_paused
+                })
+                .unwrap_or(false);
+        if !keep_old_for_crossfade {
+            if let Some(ref p) = self.player {
+                p.stop();
+            }
         }
         self.loading_track_id = Some(tid.clone());
         self.emit(&UiOutEvent::NowPlaying {
@@ -1829,7 +2195,9 @@ impl AppState {
             position_secs: 0.0,
             is_loaded: false,
             is_paused: false,
+            energy: 0.0,
         });
+        self.sync_presence(true);
 
         let proxy = self.proxy.clone();
         self.rt.spawn(async move {
@@ -1867,6 +2235,12 @@ impl AppState {
 
     fn next_track(&mut self, auto_advance: bool) {
         if self.queue.is_empty() {
+            return;
+        }
+        if auto_advance && matches!(self.sleep_timer, SleepTimerMode::EndOfTrack) {
+            self.sleep_timer = SleepTimerMode::Off;
+            self.emit_sleep_timer();
+            self.set_playback_paused(true);
             return;
         }
         if auto_advance && self.repeat == RepeatMode::One {
@@ -2255,10 +2629,13 @@ fn open_oauth_window(
 }
 
 fn main() {
+    let data_dir = local_data_dir();
+    smtc::register_windows_app_identity(&data_dir);
+
     let event_loop = EventLoopBuilder::<AppEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
-    let web_data_dir = local_data_dir().join("webview");
+    let web_data_dir = data_dir.join("webview");
     let _ = std::fs::create_dir_all(&web_data_dir);
     let mut web_context = WebContext::new(Some(web_data_dir));
 
@@ -2286,10 +2663,16 @@ fn main() {
         .ok();
 
     let config = load_config();
-    let (player, player_error) = match AudioPlayer::new() {
+    let (player, player_error) = match AudioPlayer::new(
+        config.crossfade_secs,
+        config.normalize_volume,
+        config.eq_bands,
+        config.playback_speed,
+    ) {
         Ok(p) => (Some(p), None),
         Err(e) => (None, Some(e)),
     };
+    let discord = DiscordRpcClient::spawn(config.discord_rpc, None);
 
     let state = Arc::new(Mutex::new(AppState {
         rt,
@@ -2299,6 +2682,7 @@ fn main() {
         account: None,
         player,
         player_error,
+        discord,
         liked_ids: HashSet::new(),
         liked_artist_ids: HashSet::new(),
         liked_album_ids: HashSet::new(),
@@ -2312,30 +2696,48 @@ fn main() {
         prefetching_ids: HashSet::new(),
         shuffle: false,
         repeat: RepeatMode::Off,
+        sleep_timer: SleepTimerMode::Off,
         rng_state: std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64 | 1)
             .unwrap_or(0x9e37_79b9_7f4a_7c15),
     }));
 
-    // Background playback progress ticker
+    // Background playback progress & sleep timer ticker
     {
         let state_tick = Arc::clone(&state);
         let proxy_tick = proxy.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(250));
-            if let Ok(st) = state_tick.lock() {
-                if let Some(ref p) = st.player {
-                    let audio = p.state();
-                    if audio.track_finished {
-                        p.clear_finished();
-                        let _ = proxy_tick.send_event(AppEvent::AutoNextTrack);
-                    } else if audio.is_loaded {
-                        st.emit(&UiOutEvent::PlaybackTick {
-                            position_secs: audio.position_secs,
-                            is_loaded: audio.is_loaded,
-                            is_paused: audio.is_paused,
-                        });
+        std::thread::spawn(move || {
+            let mut tick_count: u64 = 0;
+            loop {
+                std::thread::sleep(Duration::from_millis(250));
+                tick_count = tick_count.wrapping_add(1);
+                if let Ok(mut st) = state_tick.lock() {
+                    if let SleepTimerMode::Until(deadline) = st.sleep_timer {
+                        if Instant::now() >= deadline {
+                            st.sleep_timer = SleepTimerMode::Off;
+                            let _ = proxy_tick.send_event(AppEvent::SleepTimerExpired);
+                        } else if tick_count % 4 == 0 {
+                            st.emit_sleep_timer();
+                        }
+                    }
+
+                    if let Some(ref p) = st.player {
+                        let audio = p.state();
+                        if audio.track_finished {
+                            p.clear_finished();
+                            let _ = proxy_tick.send_event(AppEvent::AutoNextTrack);
+                        } else if audio.is_loaded {
+                            st.emit(&UiOutEvent::PlaybackTick {
+                                position_secs: audio.position_secs,
+                                is_loaded: audio.is_loaded,
+                                is_paused: audio.is_paused,
+                                energy: audio.energy,
+                            });
+                            if tick_count % 20 == 0 {
+                                st.sync_presence(false);
+                            }
+                        }
                     }
                 }
             }
@@ -2426,6 +2828,30 @@ fn main() {
 
     let mut oauth_win: Option<(Window, WebView, WindowId)> = None;
     let mut last_maximized = main_window.is_maximized();
+    #[cfg(target_os = "windows")]
+    let main_hwnd = main_window.hwnd() as isize;
+    #[cfg(not(target_os = "windows"))]
+    let main_hwnd = 0isize;
+    smtc::bind_window_identity(main_hwnd, &data_dir);
+    let mut smtc = {
+        let smtc_proxy = proxy.clone();
+        SmtcController::init(main_hwnd, move |act| {
+            let _ = smtc_proxy.send_event(AppEvent::Smtc(act));
+        })
+    };
+    let mut taskbar = {
+        let tb_proxy = proxy.clone();
+        TaskbarController::init(main_hwnd, move |act| {
+            let _ = tb_proxy.send_event(AppEvent::Taskbar(act));
+        })
+    };
+    let tray = {
+        let tray_proxy = proxy.clone();
+        TrayController::init(move |act| {
+            let _ = tray_proxy.send_event(AppEvent::Tray(act));
+        })
+    };
+    let mut last_smtc_track_id: Option<String> = None;
 
     event_loop.run(move |event, elwt, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -2449,7 +2875,40 @@ fn main() {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                if window_id == main_window_id {
+                    let minimize = state
+                        .lock()
+                        .map(|s| s.config.minimize_to_tray)
+                        .unwrap_or(false);
+                    if minimize {
+                        main_window.set_visible(false);
+                    } else {
+                        if let Ok(st) = state.lock() {
+                            if let Some(ref p) = st.player {
+                                p.stop();
+                            }
+                            st.discord.set_presence(None);
+                        }
+                        *control_flow = ControlFlow::Exit;
+                    }
+                } else if let Some((_, _, oid)) = &oauth_win {
+                    if *oid == window_id {
+                        oauth_win = None;
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::LoginError { message: "" })
+                        {
+                            let js = format!("window.__yamEvent && window.__yamEvent({json});");
+                            let _ = main_webview.evaluate_script(&js);
+                        }
+                    }
+                }
+            }
+            Event::WindowEvent {
+                window_id,
+                event: WindowEvent::Destroyed,
                 ..
             } => {
                 if window_id == main_window_id {
@@ -2525,7 +2984,9 @@ fn main() {
                             ) {
                                 if let Ok(mut st) = state.lock() {
                                     st.wave_batch_id = bid.to_string();
-                                    if st.queue_source == "wave" {
+                                    if st.queue_source == "wave"
+                                        || st.queue_source.starts_with("track:")
+                                    {
                                         if let Ok(list) = serde_json::from_value::<Vec<TrackView>>(
                                             serde_json::Value::Array(arr.clone()),
                                         ) {
@@ -2592,12 +3053,21 @@ fn main() {
                     }
                 }
                 AppEvent::WinClose => {
-                    if let Ok(st) = state.lock() {
-                        if let Some(ref p) = st.player {
-                            p.stop();
+                    let minimize = state
+                        .lock()
+                        .map(|s| s.config.minimize_to_tray)
+                        .unwrap_or(false);
+                    if minimize {
+                        main_window.set_visible(false);
+                    } else {
+                        if let Ok(st) = state.lock() {
+                            if let Some(ref p) = st.player {
+                                p.stop();
+                            }
+                            st.discord.set_presence(None);
                         }
+                        *control_flow = ControlFlow::Exit;
                     }
-                    *control_flow = ControlFlow::Exit;
                 }
                 AppEvent::PrefetchAudioReady(tid, bytes) => {
                     if let Ok(mut st) = state.lock() {
@@ -2618,13 +3088,15 @@ fn main() {
                         {
                             st.loading_track_id = None;
                             let vol = st.config.volume;
+                            let track_opt = st.queue_index.and_then(|i| st.queue.get(i).cloned());
+                            let dur_hint = track_opt
+                                .as_ref()
+                                .map(|t| t.duration_secs as f32)
+                                .unwrap_or(0.0);
                             if let Some(ref p) = st.player {
-                                p.play_bytes(bytes, vol);
+                                p.play_bytes_with_duration(bytes, vol, dur_hint);
                             }
-                            if let (Some(idx), Some(track)) = (
-                                st.queue_index,
-                                st.queue_index.and_then(|i| st.queue.get(i).cloned()),
-                            ) {
+                            if let (Some(idx), Some(track)) = (st.queue_index, track_opt) {
                                 st.emit(&UiOutEvent::NowPlaying {
                                     track: &track,
                                     index: idx,
@@ -2635,7 +3107,9 @@ fn main() {
                                     position_secs: 0.0,
                                     is_loaded: true,
                                     is_paused: false,
+                                    energy: 0.0,
                                 });
+                                st.sync_presence(true);
                             }
                             st.prefetch_next_track();
                         }
@@ -2718,6 +3192,157 @@ fn main() {
                         });
                     }
                 }
+                AppEvent::Smtc(action) => {
+                    if let Ok(mut st) = state.lock() {
+                        match action {
+                            SmtcAction::Play => st.set_playback_paused(false),
+                            SmtcAction::Pause => st.set_playback_paused(true),
+                            SmtcAction::Toggle => st.toggle_playback(),
+                            SmtcAction::Next => st.next_track(false),
+                            SmtcAction::Previous => st.prev_track(),
+                            SmtcAction::Stop => {
+                                if let Some(ref p) = st.player {
+                                    p.stop();
+                                }
+                                st.emit(&UiOutEvent::PlaybackTick {
+                                    position_secs: 0.0,
+                                    is_loaded: false,
+                                    is_paused: false,
+                                    energy: 0.0,
+                                });
+                                st.sync_presence(false);
+                            }
+                            SmtcAction::SeekBySecs(delta) => {
+                                let cur = st
+                                    .player
+                                    .as_ref()
+                                    .map(|p| p.state().position_secs)
+                                    .unwrap_or(0.0);
+                                let next_pos = (cur as f64 + delta).max(0.0) as f32;
+                                if let Some(ref p) = st.player {
+                                    p.seek(next_pos);
+                                    let ps = p.state();
+                                    st.emit(&UiOutEvent::PlaybackTick {
+                                        position_secs: next_pos,
+                                        is_loaded: ps.is_loaded,
+                                        is_paused: ps.is_paused,
+                                        energy: ps.energy,
+                                    });
+                                    st.sync_presence(false);
+                                }
+                            }
+                            SmtcAction::SetPositionSecs(pos) => {
+                                let next_pos = pos.max(0.0) as f32;
+                                if let Some(ref p) = st.player {
+                                    p.seek(next_pos);
+                                    let ps = p.state();
+                                    st.emit(&UiOutEvent::PlaybackTick {
+                                        position_secs: next_pos,
+                                        is_loaded: ps.is_loaded,
+                                        is_paused: ps.is_paused,
+                                        energy: ps.energy,
+                                    });
+                                    st.sync_presence(false);
+                                }
+                            }
+                        }
+                    }
+                }
+                AppEvent::Taskbar(action) => {
+                    if let Ok(mut st) = state.lock() {
+                        match action {
+                            TaskbarAction::Prev => st.prev_track(),
+                            TaskbarAction::TogglePlay => st.toggle_playback(),
+                            TaskbarAction::Next => st.next_track(false),
+                        }
+                    }
+                }
+                AppEvent::Tray(action) => match action {
+                    TrayAction::ShowOrRestore => {
+                        main_window.set_visible(true);
+                        main_window.set_minimized(false);
+                        main_window.set_focus();
+                    }
+                    TrayAction::Quit => {
+                        if let Ok(st) = state.lock() {
+                            if let Some(ref p) = st.player {
+                                p.stop();
+                            }
+                            st.discord.set_presence(None);
+                        }
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    TrayAction::TogglePlay => {
+                        if let Ok(mut st) = state.lock() {
+                            st.toggle_playback();
+                        }
+                    }
+                    TrayAction::Next => {
+                        if let Ok(mut st) = state.lock() {
+                            st.next_track(false);
+                        }
+                    }
+                    TrayAction::ToggleLike => {
+                        if let Ok(mut st) = state.lock() {
+                            if let Some(tid) = st
+                                .queue_index
+                                .and_then(|i| st.queue.get(i))
+                                .map(|t| t.id.clone())
+                            {
+                                st.toggle_like_track(tid);
+                            }
+                        }
+                    }
+                },
+                AppEvent::SleepTimerExpired => {
+                    if let Ok(mut st) = state.lock() {
+                        st.sleep_timer = SleepTimerMode::Off;
+                        st.emit_sleep_timer();
+                        st.set_playback_paused(true);
+                    }
+                }
+                AppEvent::SyncIntegrations {
+                    track,
+                    is_playing,
+                    is_paused,
+                    is_liked,
+                    position_secs,
+                    metadata_changed,
+                } => {
+                    if let Some(ref mut tb_ctrl) = taskbar {
+                        tb_ctrl.set_playing(is_playing);
+                    }
+                    if let Some(ref tray_ctrl) = tray {
+                        tray_ctrl.update_state(
+                            track.as_ref().map(|t| t.title.as_str()),
+                            track.as_ref().map(|t| t.artists.as_str()),
+                            is_playing,
+                            is_liked,
+                        );
+                    }
+                    if let Some(ref mut smtc_ctrl) = smtc {
+                        if let Some(ref t) = track {
+                            if metadata_changed || last_smtc_track_id.as_deref() != Some(&t.id) {
+                                last_smtc_track_id = Some(t.id.clone());
+                                smtc_ctrl.set_track(
+                                    &t.title,
+                                    &t.artists,
+                                    &t.album,
+                                    t.cover_lg.as_deref().or(t.cover_sm.as_deref()),
+                                    t.duration_secs as f64,
+                                );
+                            }
+                            if is_playing || is_paused {
+                                smtc_ctrl.set_playback(is_playing, position_secs as f64);
+                            } else {
+                                smtc_ctrl.set_playback(false, position_secs as f64);
+                            }
+                        } else {
+                            last_smtc_track_id = None;
+                            smtc_ctrl.set_stopped();
+                        }
+                    }
+                }
             },
             _ => {}
         }
@@ -2781,5 +3406,43 @@ mod tests {
         let c2: IpcCommand =
             serde_json::from_str(r#"{"cmd":"check_updates","silent":true}"#).unwrap();
         assert!(matches!(c2, IpcCommand::CheckUpdates { silent: true }));
+    }
+
+    #[test]
+    fn test_v040_ipc_and_config_compat() {
+        let legacy: AppConfig = serde_json::from_str(r#"{"token":null,"volume":0.5}"#).unwrap();
+        assert!(!legacy.minimize_to_tray);
+        assert!(legacy.discord_rpc);
+        assert_eq!(legacy.crossfade_secs, 2.0);
+        assert!(!legacy.normalize_volume);
+        assert!(!legacy.inline_wave_lyrics);
+        assert_eq!(legacy.eq_bands, [0.0; 5]);
+        assert_eq!(legacy.playback_speed, 1.0);
+        assert!(!legacy.autostart);
+
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"play_track_wave","track_id":"123"}"#).unwrap(),
+            IpcCommand::PlayTrackWave { track_id } if track_id == "123"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"queue_move","from":1,"to":2}"#).unwrap(),
+            IpcCommand::QueueMove { from: 1, to: 2 }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"queue_remove","index":3}"#).unwrap(),
+            IpcCommand::QueueRemove { index: 3 }
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"queue_clear_upcoming"}"#).unwrap(),
+            IpcCommand::QueueClearUpcoming
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"set_sleep_timer","mode":"30"}"#).unwrap(),
+            IpcCommand::SetSleepTimer { mode } if mode == "30"
+        ));
+        assert!(matches!(
+            serde_json::from_str::<IpcCommand>(r#"{"cmd":"update_settings","discord_rpc":true,"crossfade_secs":2}"#).unwrap(),
+            IpcCommand::UpdateSettings { discord_rpc: Some(true), crossfade_secs: Some(v), .. } if (v - 2.0).abs() < 1e-5
+        ));
     }
 }
