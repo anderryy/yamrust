@@ -504,6 +504,10 @@
 .helper-line {
   min-height: 1lh;
   font-size: var(--text-sm);
+  color: var(--color-ink-2);
+}
+
+.helper-line.is-error {
   color: var(--color-error);
 }
 

@@ -81,7 +81,7 @@
     currentAlbumPage: null,
     ctxTarget: null,
     plModalMode: null,
-    appVersion: "0.3.2",
+    appVersion: "0.3.3",
     pendingUpdate: null,
     updateBannerDismissed: false,
     lastRenderedTrackId: null,
@@ -2735,9 +2735,14 @@
     });
   }
 
+  function setAuthStatus(msg, isError = false) {
+    els.authStatus.textContent = msg || "";
+    els.authStatus.classList.toggle("is-error", Boolean(isError && msg));
+  }
+
   // Event Bindings
   els.btnOAuth.addEventListener("click", () => {
-    els.authStatus.textContent = "Открываю окно авторизации Яндекса…";
+    setAuthStatus("Открываю окно авторизации Яндекса…", false);
     sendIpc({ cmd: "open_oauth" });
   });
 
@@ -2752,10 +2757,10 @@
     e.preventDefault();
     const tok = els.tokenInput.value.trim();
     if (!tok) {
-      els.authStatus.textContent = "Введите токен или ссылку авторизации.";
+      setAuthStatus("Введите токен или ссылку авторизации.", true);
       return;
     }
-    els.authStatus.textContent = "Проверяю токен…";
+    setAuthStatus("Проверяю токен…", false);
     els.btnTokenSubmit.disabled = true;
     sendIpc({ cmd: "login_token", token: tok });
   });
@@ -4059,7 +4064,7 @@
         updateModesUi();
         if (ev.player_error) showError(ev.player_error);
         if (ev.has_token) {
-          els.authStatus.textContent = "Выполняю вход…";
+          setAuthStatus("Выполняю вход…", false);
         }
         break;
 
@@ -4127,7 +4132,7 @@
         closeFocusOverlay();
         els.appView.hidden = true;
         els.authView.hidden = false;
-        els.authStatus.textContent = "";
+        setAuthStatus("", false);
         els.btnTokenSubmit.disabled = false;
         break;
 
@@ -4155,7 +4160,11 @@
 
       case "login_error":
         els.btnTokenSubmit.disabled = false;
-        els.authStatus.textContent = ev.message || "Ошибка входа.";
+        setAuthStatus(ev.message || "", Boolean(ev.message));
+        if (ev.message && ev.message.includes("браузере") && els.tokenForm.hidden) {
+          els.tokenForm.hidden = false;
+          els.btnToggleToken.setAttribute("aria-expanded", "true");
+        }
         break;
 
       case "home_feed":
@@ -4503,4 +4512,11 @@
   };
 
   sendIpc({ cmd: "init" });
+
+  // Load external fonts asynchronously after UI scripts initialize so slow/blocked CDNs never stall buttons.
+  const fontLink = document.createElement("link");
+  fontLink.rel = "stylesheet";
+  fontLink.href =
+    "https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap";
+  document.head.appendChild(fontLink);
 })();

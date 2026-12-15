@@ -344,9 +344,6 @@ fn setup_html() -> String {
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Установка YamRust</title>
 <meta name="description" content="Установщик минималистичного чёрно-белого клиента Яндекс Музыки YamRust.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Golos+Text:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
 /* Hallmark · shape: app screen · genre: atmospheric · theme: custom · idea: "Monochrome YamRust setup window matching floating iOS glass pills and clean hierarchy" · vibe: "monochrome glass pill setup pure black white"
  * nav: floating-topbar · signature: floating glass path capsule and monochrome toggles anchored over an atmospheric bloom · states: install, uninstall, busy, done, error

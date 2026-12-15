@@ -2154,20 +2154,26 @@ fn spawn_collection_refresh(
     });
 }
 
-fn open_oauth_window(
-    event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
-    web_context: &mut WebContext,
-    proxy: EventLoopProxy<AppEvent>,
-) -> Option<(Window, WebView, WindowId)> {
-    let win = WindowBuilder::new()
-        .with_title("Вход через Яндекс")
-        .with_window_icon(make_app_icon())
-        .with_inner_size(LogicalSize::new(480.0, 680.0))
-        .build(event_loop)
-        .ok()?;
-    apply_dark_titlebar(&win);
-    let id = win.id();
+#[cfg(target_os = "windows")]
+fn open_url_in_system_browser(url: &str) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
 
+#[cfg(not(target_os = "windows"))]
+fn open_url_in_system_browser(url: &str) {
+    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+}
+
+fn build_oauth_webview(
+    win: &Window,
+    web_context: &mut WebContext,
+    proxy: &EventLoopProxy<AppEvent>,
+) -> Result<WebView, String> {
     let nav_proxy = proxy.clone();
     let ipc_proxy = proxy.clone();
 
@@ -2186,7 +2192,7 @@ fn open_oauth_window(
         })();
     "#;
 
-    let webview = WebViewBuilder::with_web_context(web_context)
+    WebViewBuilder::with_web_context(web_context)
         .with_url(OAUTH_URL)
         .with_initialization_script(init_script)
         .with_navigation_handler(move |url| {
@@ -2207,10 +2213,37 @@ fn open_oauth_window(
                 let _ = ipc_proxy.send_event(AppEvent::OAuthTokenCaptured(tok));
             }
         })
-        .build(&win)
-        .ok()?;
+        .build(win)
+        .map_err(|e| format!("WebView авторизации: {e}"))
+}
 
-    Some((win, webview, id))
+fn open_oauth_window(
+    event_loop: &tao::event_loop::EventLoopWindowTarget<AppEvent>,
+    web_context: &mut WebContext,
+    proxy: EventLoopProxy<AppEvent>,
+) -> Result<(Window, WebView, WindowId), String> {
+    let win = WindowBuilder::new()
+        .with_title("Вход через Яндекс")
+        .with_window_icon(make_app_icon())
+        .with_inner_size(LogicalSize::new(480.0, 680.0))
+        .build(event_loop)
+        .map_err(|e| format!("Окно входа: {e}"))?;
+    apply_dark_titlebar(&win);
+    let id = win.id();
+
+    let webview = match build_oauth_webview(&win, web_context, &proxy) {
+        Ok(wv) => wv,
+        Err(_) => {
+            let oauth_dir = local_data_dir().join("webview-oauth");
+            let _ = std::fs::create_dir_all(&oauth_dir);
+            let mut isolated_ctx = WebContext::new(Some(oauth_dir));
+            build_oauth_webview(&win, &mut isolated_ctx, &proxy)?
+        }
+    };
+    win.set_visible(true);
+    win.set_focus();
+
+    Ok((win, webview, id))
 }
 
 fn main() {
@@ -2408,7 +2441,7 @@ fn main() {
             }
             Event::WindowEvent {
                 window_id,
-                event: WindowEvent::CloseRequested,
+                event: WindowEvent::CloseRequested | WindowEvent::Destroyed,
                 ..
             } => {
                 if window_id == main_window_id {
@@ -2416,6 +2449,12 @@ fn main() {
                 } else if let Some((_, _, oid)) = &oauth_win {
                     if *oid == window_id {
                         oauth_win = None;
+                        if let Ok(json) =
+                            serde_json::to_string(&UiOutEvent::LoginError { message: "" })
+                        {
+                            let js = format!("window.__yamEvent && window.__yamEvent({json});");
+                            let _ = main_webview.evaluate_script(&js);
+                        }
                     }
                 }
             }
@@ -2500,8 +2539,25 @@ fn main() {
                 }
                 AppEvent::OpenOAuthWindow => {
                     if oauth_win.is_none() {
-                        oauth_win = open_oauth_window(elwt, &mut web_context, proxy.clone());
+                        match open_oauth_window(elwt, &mut web_context, proxy.clone()) {
+                            Ok(win_pair) => oauth_win = Some(win_pair),
+                            Err(err) => {
+                                open_url_in_system_browser(OAUTH_URL);
+                                let msg = format!(
+                                    "{err}. Страница входа открыта в браузере — вставьте ссылку после редиректа в «По токену»."
+                                );
+                                if let Ok(json) =
+                                    serde_json::to_string(&UiOutEvent::LoginError { message: &msg })
+                                {
+                                    let js =
+                                        format!("window.__yamEvent && window.__yamEvent({json});");
+                                    let _ = main_webview.evaluate_script(&js);
+                                }
+                            }
+                        }
                     } else if let Some((ref w, _, _)) = oauth_win {
+                        w.set_minimized(false);
+                        w.set_visible(true);
                         w.set_focus();
                     }
                 }
