@@ -112,6 +112,14 @@ impl BiquadBand {
 mod spectrum;
 use spectrum::{Spectrum, FFT_LEN};
 
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScopeMode {
+    Fl,
+    Spectrum,
+    Waveform,
+}
+
 const MIX_RATE: u32 = 48000;
 const SCOPE_LEN: usize = 1152;
 // Leave a full window of headroom while the UI copies the latest frames.
@@ -144,20 +152,21 @@ impl Scope {
         })
     }
     fn snapshot(&self) -> Vec<i16> {
-        let mut frames = self.recent(SCOPE_LEN);
-        (0..SCOPE_LEN)
-            .step_by(4)
-            .map(|_| {
-                frames
-                    .by_ref()
-                    .take(4)
-                    .map(|(l, r)| {
-                        if l.unsigned_abs() >= r.unsigned_abs() {
-                            l
-                        } else {
-                            r
-                        }
-                    })
+        // Pick a single channel for the entire sweep. Switching per sample
+        // creates spikes that neither channel contains, especially in stereo.
+        let mut frames = [(0i16, 0i16); SCOPE_LEN];
+        let (mut left, mut right) = (0i64, 0i64);
+        for (frame, (l, r)) in frames.iter_mut().zip(self.recent(SCOPE_LEN)) {
+            *frame = (l, r);
+            left += i64::from(l).pow(2);
+            right += i64::from(r).pow(2);
+        }
+        frames
+            .chunks_exact(4)
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|&(l, r)| if left >= right { l } else { r })
                     .max_by_key(|v| v.unsigned_abs())
                     .unwrap_or_default()
             })
@@ -856,11 +865,11 @@ impl AudioPlayer {
         let _ = self.tx.send(AudioCmd::SetVolume(volume));
     }
 
-    pub fn scope(&mut self, spectrum: bool) -> Vec<i16> {
-        if spectrum {
-            self.spectrum.analyze(&self.scope)
-        } else {
-            self.scope.snapshot()
+    pub fn scope(&mut self, mode: ScopeMode) -> Vec<i16> {
+        match mode {
+            ScopeMode::Waveform => self.scope.snapshot(),
+            ScopeMode::Spectrum => self.spectrum.analyze(&self.scope, spectrum::Scale::Classic),
+            ScopeMode::Fl => self.spectrum.analyze(&self.scope, spectrum::Scale::Fl),
         }
     }
 
@@ -930,6 +939,15 @@ mod tests {
         sink.set_volume(0.);
         assert!(block().iter().all(|v| *v == 0));
     }
+    #[test]
+    fn waveform_does_not_splice_opposite_channels() {
+        let scope = super::Scope::new();
+        for n in 0..super::SCOPE_LEN {
+            scope.push(0.6, if n % 8 == 0 { -0.8 } else { 0.0 });
+        }
+        assert!(scope.snapshot().iter().all(|x| *x > 0));
+    }
+
     #[test]
     fn scope_observes_post_gain_mix_and_silence() {
         use super::*;

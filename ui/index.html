@@ -11,7 +11,7 @@
 </head>
 <body>
   <!-- AUTH VIEW -->
-  <section id="auth-view" class="auth-screen" aria-label="Вход в аккаунт" data-win-drag="true">
+  <section id="auth-view" class="auth-screen is-starting" aria-label="Вход в аккаунт" data-win-drag="true">
     <div class="auth-topbar" data-win-drag="true">
       <div class="win-controls glass-pill" role="group" aria-label="Управление окном">
         <button id="auth-win-min" type="button" class="win-btn" aria-label="Свернуть">
@@ -95,16 +95,8 @@
 
           <div class="brand-popover__rows">
             <div class="brand-popover__row">
-              <span>Разработчик</span>
-              <button id="btn-open-developer" type="button" class="brand-popover__link">anderryy</button>
-            </div>
-            <div class="brand-popover__row">
               <span>Версия</span>
-              <span id="app-version-label" class="num">v0.3.4</span>
-            </div>
-            <div class="brand-popover__row">
-              <span>Стек</span>
-              <span>Rust, WebView2, rodio</span>
+              <span id="app-version-label" class="num">v0.5.1</span>
             </div>
           </div>
 
@@ -122,13 +114,13 @@
         <div class="nav-indicator" id="nav-indicator" aria-hidden="true"></div>
         <button type="button" class="nav-tab is-active" data-tab="wave">Моя волна</button>
         <button type="button" class="nav-tab" data-tab="home">Тренды</button>
-        <button type="button" class="nav-tab" data-tab="collection">Коллекция</button>
         <button type="button" class="nav-tab" data-tab="search">Поиск</button>
+        <button type="button" class="nav-tab" data-tab="collection">Коллекция</button>
       </nav>
 
-      <div class="top-right-islands">
+      <div class="top-right-islands glass-pill">
         <div class="user-menu-wrap">
-          <button id="btn-user-menu" type="button" class="user-island glass-pill" aria-expanded="false" aria-haspopup="menu">
+          <button id="btn-user-menu" type="button" class="user-island" aria-expanded="false" aria-haspopup="menu">
             <span id="account-avatar" class="user-island__avatar" aria-hidden="true">
               <span id="account-avatar-letter">Я</span>
             </span>
@@ -167,7 +159,7 @@
           </div>
         </div>
 
-        <div class="win-controls glass-pill" role="group" aria-label="Управление окном">
+        <div class="win-controls" role="group" aria-label="Управление окном">
           <button id="btn-win-min" type="button" class="win-btn" aria-label="Свернуть">
             <svg width="13" height="13" viewBox="0 0 16 16" aria-hidden="true">
               <line x1="3" y1="8.5" x2="13" y2="8.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
@@ -351,16 +343,6 @@
 
           <div class="wave-tune-wrap">
             <div class="wave-tune-actions">
-              <button id="btn-wave-tune" type="button" class="glass-circle" aria-label="Настроить волну" aria-expanded="false" title="Настроить волну">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-                  <line x1="4" y1="7" x2="20" y2="7"/>
-                  <line x1="4" y1="12" x2="20" y2="12"/>
-                  <line x1="4" y1="17" x2="20" y2="17"/>
-                  <circle cx="9" cy="7" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
-                  <circle cx="15" cy="12" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
-                  <circle cx="11" cy="17" r="2.2" fill="var(--color-paper)" stroke="currentColor" stroke-width="2"/>
-                </svg>
-              </button>
               <button id="btn-wave-expand" type="button" class="glass-circle" aria-label="Развернуть плеер" title="Развернуть плеер">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/>
@@ -383,19 +365,26 @@
           <button id="wave-inline-lyric" type="button" class="wave-inline-lyric" hidden aria-label="Открыть полный текст песни"></button>
         </div>
 
-      <!-- Left-side Wave Tune Drawer -->
-      <aside id="mood-capsule" class="tune-drawer glass-pill" aria-label="Настройка Моей волны" hidden>
-        <div class="tune-drawer__head">
-          <h2>Настройка волны</h2>
-          <div class="tune-drawer__actions">
+      <canvas id="wave-scope" class="wave-scope" role="button" tabindex="0"></canvas>
+      <aside id="wave-queue-drawer" class="queue-drawer glass-pill" aria-label="Настроение Моей волны" hidden>
+        <div class="queue-drawer__head">
+          <h2>Настроение</h2>
+          <div class="queue-drawer__actions">
             <button id="btn-reset-wave-tune" type="button" class="btn btn--glass btn--sm" hidden>Сбросить</button>
-            <button id="btn-close-tune" type="button" class="icon-btn" aria-label="Закрыть настройку волны">
+            <button id="btn-close-queue" type="button" class="icon-btn" aria-label="Закрыть настроение">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
                 <line x1="18" y1="6" x2="6" y2="18"/>
                 <line x1="6" y1="6" x2="18" y2="18"/>
               </svg>
             </button>
           </div>
+        </div>
+        <div class="mood-options" role="group" aria-label="Настроение Моей волны">
+          <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all" aria-pressed="true">Любое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
+          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
         </div>
         <div class="tune-drawer__sections">
           <div class="tune-drawer__section">
@@ -415,28 +404,6 @@
               <button type="button" class="mood-chip" data-wave-axis="language" data-wave-val="not-russian">Иностранный</button>
             </div>
           </div>
-        </div>
-      </aside>
-
-      <canvas id="wave-scope" class="wave-scope" role="button" tabindex="0"></canvas>
-      <aside id="wave-queue-drawer" class="queue-drawer glass-pill" aria-label="Настроение Моей волны" hidden>
-        <div class="queue-drawer__head">
-          <h2>Настроение</h2>
-          <div class="queue-drawer__actions">
-            <button id="btn-close-queue" type="button" class="icon-btn" aria-label="Закрыть настроение">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <line x1="18" y1="6" x2="6" y2="18"/>
-                <line x1="6" y1="6" x2="18" y2="18"/>
-              </svg>
-            </button>
-          </div>
-        </div>
-        <div class="mood-options" role="group" aria-label="Настроение Моей волны">
-          <button type="button" class="mood-chip is-active" data-wave-axis="mood" data-wave-val="all" aria-pressed="true">Любое</button>
-          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="active">Бодрое</button>
-          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="fun">Весёлое</button>
-          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="calm">Спокойное</button>
-          <button type="button" class="mood-chip" data-wave-axis="mood" data-wave-val="sad">Грустное</button>
         </div>
         <p id="wave-loading" role="status" hidden>Подбираем музыку…</p>
         <div id="wave-empty" hidden>
@@ -1343,12 +1310,19 @@
     </section>
 
     <!-- CONTEXT MENU FOR ANY TRACK -->
+    <div id="share-status" class="share-status glass-pill" role="status" hidden></div>
     <div id="track-ctx-menu" class="ctx-menu glass-pill" role="menu" hidden>
       <div class="ctx-menu__header">
         <span id="ctx-track-title" class="ctx-menu__title">Трек</span>
         <span id="ctx-track-artist" class="ctx-menu__sub">Исполнитель</span>
       </div>
       <div class="ctx-menu__items">
+        <button id="ctx-share" type="button" class="ctx-menu__item" role="menuitem" title="Скопировать ссылку на трек">
+          Поделиться
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 15V3m-5 5 5-5 5 5M5 11H3v8a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8h-2"/>
+          </svg>
+        </button>
         <button id="ctx-play-next" type="button" class="ctx-menu__item" role="menuitem">Играть следующим</button>
         <button id="ctx-add-queue" type="button" class="ctx-menu__item" role="menuitem">Добавить в очередь</button>
         <button id="ctx-track-wave" type="button" class="ctx-menu__item" role="menuitem">Волна по этому треку</button>
@@ -1386,11 +1360,24 @@
           <div id="settings-pane-sound" class="settings-pane">
             <div class="settings-row">
               <div class="settings-row__meta">
+                <span class="settings-row__title">Визуализация звука</span>
+                <span class="settings-row__desc">В «Моей волне» и развёрнутом плеере</span>
+              </div>
+              <div class="settings-seg" role="group" aria-label="Визуализация звука">
+                <button type="button" class="settings-seg__btn is-active" data-scope="fl" aria-pressed="true">Подробный спектр</button>
+                <button type="button" class="settings-seg__btn" data-scope="spectrum" aria-pressed="false">Классический спектр</button>
+                <button type="button" class="settings-seg__btn" data-scope="waveform" aria-pressed="false">Осциллограмма</button>
+                <button type="button" class="settings-seg__btn" data-scope="off" aria-pressed="false">Выкл</button>
+              </div>
+            </div>
+            <div class="settings-row">
+              <div class="settings-row__meta">
                 <span class="settings-row__title">Плавный переход (Crossfade)</span>
                 <span class="settings-row__desc">Наложение концовки трека на начало следующего</span>
               </div>
               <div class="settings-seg" role="group" aria-label="Плавный переход">
                 <button type="button" class="settings-seg__btn" data-crossfade="0">Выкл</button>
+                <button type="button" class="settings-seg__btn" data-crossfade="1">1 с</button>
                 <button type="button" class="settings-seg__btn is-active" data-crossfade="2">2 с</button>
                 <button type="button" class="settings-seg__btn" data-crossfade="3">3 с</button>
                 <button type="button" class="settings-seg__btn" data-crossfade="5">5 с</button>

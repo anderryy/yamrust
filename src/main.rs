@@ -3,6 +3,7 @@
 mod api;
 mod config;
 mod discord;
+mod instance;
 mod oauth;
 mod player;
 mod smtc;
@@ -14,7 +15,7 @@ mod webview_loader;
 use api::{TrackView, YandexMusicClient};
 use config::{load_config, local_data_dir, save_config, AppConfig};
 use discord::{DiscordPresence, DiscordRpcClient};
-use player::AudioPlayer;
+use player::{AudioPlayer, ScopeMode};
 use serde::{Deserialize, Serialize};
 use smtc::{SmtcAction, SmtcController};
 use std::borrow::Cow;
@@ -164,8 +165,7 @@ enum IpcCommand {
         artist_id: String,
     },
     Scope {
-        #[serde(default)]
-        spectrum: bool,
+        mode: ScopeMode,
     },
     LoadAlbum {
         album_id: String,
@@ -402,7 +402,7 @@ enum UiOutEvent<'a> {
     },
     Scope {
         samples: Vec<i16>,
-        spectrum: bool,
+        mode: ScopeMode,
     },
     Releases {
         artist_id: &'a str,
@@ -1031,13 +1031,13 @@ impl AppState {
                     repeat: self.repeat,
                 });
             }
-            IpcCommand::Scope { spectrum } => {
+            IpcCommand::Scope { mode } => {
                 let samples = self
                     .player
                     .as_mut()
-                    .map(|player| player.scope(spectrum))
+                    .map(|player| player.scope(mode))
                     .unwrap_or_default();
-                self.emit(&UiOutEvent::Scope { samples, spectrum });
+                self.emit(&UiOutEvent::Scope { samples, mode });
             }
             IpcCommand::Seek { secs } => {
                 if !secs.is_finite() {
@@ -1723,9 +1723,7 @@ impl AppState {
                 let _ = self.proxy.send_event(AppEvent::WinClose);
             }
             IpcCommand::OpenExternalUrl { url } => {
-                if url == "https://github.com/anderryy"
-                    || url == "https://github.com/anderryy/yamrust"
-                {
+                if url == GITHUB_WEB_BASE {
                     open_url_in_system_browser(&url);
                 }
             }
@@ -2707,6 +2705,14 @@ fn main() {
         }
         return;
     }
+    let instance = match instance::Instance::claim(windows::core::w!("Local\\YamRust.Player.Show")) {
+        Ok(Some(first)) => first,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("Не удалось открыть событие YamRust: {err}");
+            std::process::exit(1);
+        }
+    };
     let data_dir = local_data_dir();
     smtc::register_windows_app_identity(&data_dir);
 
@@ -2792,6 +2798,9 @@ fn main() {
             let mut tick_count: u64 = 0;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
+                if instance.take_restore_request() {
+                    let _ = proxy_tick.send_event(AppEvent::Tray(TrayAction::ShowOrRestore));
+                }
                 tick_count = tick_count.wrapping_add(1);
                 if let Ok(mut st) = state_tick.lock() {
                     if let SleepTimerMode::Until(deadline) = st.sleep_timer {
@@ -2925,7 +2934,7 @@ fn main() {
             let _ = tb_proxy.send_event(AppEvent::Taskbar(act));
         })
     };
-    let tray = {
+    let mut tray = {
         let tray_proxy = proxy.clone();
         TrayController::init(move |act| {
             let _ = tray_proxy.send_event(AppEvent::Tray(act));
@@ -2937,6 +2946,10 @@ fn main() {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::LoopDestroyed => {
+                // Remove the notification icon before Tao terminates the process.
+                drop(tray.take());
+            }
             Event::WindowEvent {
                 window_id,
                 event: WindowEvent::Resized(_),
@@ -2963,7 +2976,7 @@ fn main() {
                         .lock()
                         .map(|s| s.config.minimize_to_tray)
                         .unwrap_or(false);
-                    if minimize {
+                    if minimize && tray.is_some() {
                         main_window.set_visible(false);
                     } else {
                         if let Ok(mut st) = state.lock() {
@@ -3086,7 +3099,7 @@ fn main() {
                         .lock()
                         .map(|s| s.config.minimize_to_tray)
                         .unwrap_or(false);
-                    if minimize {
+                    if minimize && tray.is_some() {
                         main_window.set_visible(false);
                     } else {
                         if let Ok(mut st) = state.lock() {

@@ -95,7 +95,7 @@
     currentAlbumPage: null,
     ctxTarget: null,
     plModalMode: null,
-    appVersion: "0.3.4",
+    appVersion: "0.5.1",
     pendingUpdate: null,
     updateBannerDismissed: false,
     lastRenderedTrackId: null,
@@ -116,7 +116,6 @@
     btnBrandHome: document.getElementById("btn-brand-home"),
     brandPopover: document.getElementById("brand-popover"),
     brandUpdateBadge: document.getElementById("brand-update-badge"),
-    btnOpenDeveloper: document.getElementById("btn-open-developer"),
     btnOpenGithub: document.getElementById("btn-open-github"),
     winDragZones: Array.from(document.querySelectorAll("[data-win-drag]")),
     btnWinMin: document.getElementById("btn-win-min"),
@@ -215,10 +214,7 @@
     btnWavePlay: document.getElementById("btn-wave-play"),
     btnWaveNext: document.getElementById("btn-wave-next"),
 
-    btnWaveTune: document.getElementById("btn-wave-tune"),
     btnWaveLyrics: document.getElementById("btn-wave-lyrics"),
-    moodCapsule: document.getElementById("mood-capsule"),
-    btnCloseTune: document.getElementById("btn-close-tune"),
     btnResetWaveTune: document.getElementById("btn-reset-wave-tune"),
     waveSettingChips: Array.from(document.querySelectorAll("[data-wave-axis]")),
     waveSubline: document.getElementById("wave-subline"),
@@ -403,6 +399,8 @@
     trackCtxMenu: document.getElementById("track-ctx-menu"),
     ctxTrackTitle: document.getElementById("ctx-track-title"),
     ctxTrackArtist: document.getElementById("ctx-track-artist"),
+    ctxShare: document.getElementById("ctx-share"),
+    shareStatus: document.getElementById("share-status"),
     ctxPlayNext: document.getElementById("ctx-play-next"),
     ctxAddQueue: document.getElementById("ctx-add-queue"),
     ctxTrackWave: document.getElementById("ctx-track-wave"),
@@ -897,11 +895,6 @@
       els.waveInfoPopover.hidden = true;
       els.btnWaveInfo.setAttribute("aria-expanded", "false");
     }
-    if (except !== "tune" && !els.moodCapsule.hidden) {
-      els.moodCapsule.hidden = true;
-      els.btnWaveTune.classList.remove("is-active");
-      els.btnWaveTune.setAttribute("aria-expanded", "false");
-    }
     if (except !== "queue" && !els.waveQueueDrawer.hidden) {
       els.waveQueueDrawer.hidden = true;
       els.btnWaveQueue.classList.remove("is-active");
@@ -954,9 +947,11 @@
     els.navTabs.forEach((btn) => {
       const active = btn.dataset.tab === tabKey;
       btn.classList.toggle("is-active", active);
-      if (active) moveNavIndicator(btn);
+      if (active) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
 
+    moveNavIndicator(els.navTabs.find(btn => btn.dataset.tab === tabKey));
     const isWave = tabKey === "wave";
     els.appView.classList.toggle("is-wave-tab", isWave);
     els.tabWave.hidden = !isWave;
@@ -2961,12 +2956,6 @@
     });
   }
 
-  if (els.btnOpenDeveloper) {
-    els.btnOpenDeveloper.addEventListener("click", () => {
-      sendIpc({ cmd: "open_external_url", url: "https://github.com/anderryy" });
-    });
-  }
-
   if (els.btnOpenGithub) {
     els.btnOpenGithub.addEventListener("click", () => {
       sendIpc({ cmd: "open_external_url", url: "https://github.com/anderryy/yamrust" });
@@ -2974,7 +2963,7 @@
   }
 
   const DRAG_IGNORE_SELECTOR =
-    "button, a, input, select, textarea, [role='button'], .brand-popover, .user-popover, .track-ctx-menu, .focus-drawer, .tune-drawer, .wave-track-capsule, .wave-vol-popover, .wave-tune-popover, .wave-art, .wave-dock, .auth-dock, .token-drawer, .nav-island, .settings-screen, .settings-shell, #settings-modal";
+    "button, a, input, select, textarea, [role='button'], .brand-popover, .user-popover, .ctx-menu, .focus-drawer, .queue-drawer, .wave-track-capsule, .wave-vol-popover, .wave-tune-popover, .wave-art, .wave-dock, .auth-dock, .token-drawer, .nav-island, .settings-screen, .settings-shell, #settings-modal";
 
   els.winDragZones.forEach((zone) => {
     const isTopbar =
@@ -3224,8 +3213,10 @@
       closeTrackContextMenu();
       return;
     }
+    closeWavePopovers();
     state.ctxAnchor = opts.anchor || null;
     state.ctxTarget = { track, opts };
+    els.ctxShare.hidden = !trackLink(track);
     els.ctxTrackTitle.textContent = track.title || "Трек";
     renderCredits(els.ctxTrackArtist, track);
     els.ctxAddQueue.hidden = els.ctxPlayNext.hidden = isRadio();
@@ -3246,17 +3237,99 @@
     }
     renderCtxPlaylists(ownedPls);
 
-    els.trackCtxMenu.hidden = false;
-    const rect = els.trackCtxMenu.getBoundingClientRect();
-    const x = Math.min(Math.max(12, clientX - rect.width + 24), window.innerWidth - rect.width - 12);
-    const spaceBelow = window.innerHeight - clientY - 16;
-    const spaceAbove = clientY - 72;
-    const y = (spaceBelow >= rect.height + 6 || spaceBelow >= spaceAbove)
-      ? Math.max(72, Math.min(clientY + 6, window.innerHeight - rect.height - 12))
-      : Math.max(72, clientY - rect.height - 6);
-    els.trackCtxMenu.style.left = Math.round(x) + "px";
-    els.trackCtxMenu.style.top = Math.round(y) + "px";
+    const menu = els.trackCtxMenu;
+    menu.hidden = false;
+    menu.scrollTop = 0;
+    menu.style.maxHeight = "";
+    const width = menu.offsetWidth;
+    const row = opts.anchor === els.btnWaveMore
+      ? opts.anchor.closest(".wave-pill-row").getBoundingClientRect() : null;
+    const sideRoom = row && innerWidth - width - 18 >= row.right + 8;
+    if (row && !sideRoom) {
+      menu.style.maxHeight = Math.max(130, row.top - 80) + "px";
+    }
+    const height = menu.offsetHeight;
+    const anchor = opts.anchor?.getBoundingClientRect();
+    const right = anchor?.right ?? clientX;
+    const left = anchor?.left ?? clientX;
+    const below = (anchor?.bottom ?? clientY) + 8;
+    const above = (anchor?.top ?? clientY) - 8 - height;
+    const clampX = x => Math.max(12, Math.min(x, innerWidth - width - 12));
+    const clampY = y => Math.max(72, Math.min(y, innerHeight - height - 12));
+    let x = clampX(right - width + 16);
+    let y = below + height <= innerHeight - 12 ? below : above;
+    if (row) {
+      x = innerWidth - width - 18;
+      y = sideRoom ? anchor.top - height / 2 : row.top - height - 8;
+    } else if (above < 72 && below + height > innerHeight - 12) {
+      x = right + width + 20 <= innerWidth ? right + 8 : left - width - 8;
+      y = clientY - height / 2;
+    }
+    menu.style.left = Math.round(clampX(x)) + "px";
+    menu.style.top = Math.round(clampY(y)) + "px";
   }
+
+  // Capture before controls that stop propagation, including clicks on the drag area.
+  function dismissTrackMenu(e) {
+    if (els.trackCtxMenu.hidden || els.trackCtxMenu.contains(e.target) ||
+        state.ctxAnchor?.contains(e.target)) return;
+    closeTrackContextMenu();
+  }
+  document.addEventListener("pointerdown", dismissTrackMenu, true);
+  document.addEventListener("click", dismissTrackMenu, true);
+  window.addEventListener("blur", closeTrackContextMenu);
+  window.addEventListener("resize", closeTrackContextMenu);
+
+  function trackLink(track) {
+    // The catalog can supply either a track ID or a track:album pair.
+    const ids = /^([1-9][0-9]*)(?::([1-9][0-9]*))?$/.exec(String(track?.id ?? ""));
+    if (!ids) return null;
+    const album = String(track.album_id || ids[2] || "");
+    const path = /^[1-9][0-9]*$/.test(album) ? "/album/" + album : "";
+    return "https://music.yandex.ru" + path + "/track/" + ids[1];
+  }
+
+  async function copyTrackLink(url) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(url);
+        return true;
+      } catch {
+        // WebView2 can restrict the Clipboard API on custom origins.
+      }
+    }
+    const field = document.createElement("textarea");
+    field.readOnly = true;
+    field.value = url;
+    field.style.cssText = "position:fixed;top:0;left:0;opacity:0;pointer-events:none";
+    const previous = document.activeElement;
+    document.body.append(field);
+    try {
+      field.focus();
+      field.select();
+      return document.execCommand("copy");
+    } catch {
+      return false;
+    } finally {
+      field.remove();
+      previous?.focus({ preventScroll: true });
+    }
+  }
+
+  let shareTimer;
+  els.ctxShare.addEventListener("click", async () => {
+    const url = trackLink(state.ctxTarget?.track);
+    closeTrackContextMenu();
+    clearTimeout(shareTimer);
+    els.shareStatus.hidden = true;
+    if (!url || !await copyTrackLink(url)) {
+      showError("Не удалось скопировать ссылку на трек");
+      return;
+    }
+    els.shareStatus.textContent = "Ссылка на трек скопирована";
+    els.shareStatus.hidden = false;
+    shareTimer = setTimeout(() => { els.shareStatus.hidden = true; }, 2200);
+  });
 
   els.ctxPlayNext.addEventListener("click", () => {
     if (state.ctxTarget) sendIpc({ cmd: "queue_insert_next", track: state.ctxTarget.track });
@@ -3365,11 +3438,6 @@
       els.waveInfoPopover.hidden = true;
       els.btnWaveInfo.setAttribute("aria-expanded", "false");
     }
-    if (!els.moodCapsule.hidden && !els.moodCapsule.contains(e.target) && !els.btnWaveTune.contains(e.target)) {
-      els.moodCapsule.hidden = true;
-      els.btnWaveTune.classList.remove("is-active");
-      els.btnWaveTune.setAttribute("aria-expanded", "false");
-    }
     if (!els.waveQueueDrawer.hidden &&
       !els.waveQueueDrawer.contains(e.target) &&
       !els.btnWaveQueue.contains(e.target) &&
@@ -3378,9 +3446,6 @@
       els.waveQueueDrawer.hidden = true;
       els.btnWaveQueue.classList.remove("is-active");
       els.btnWaveQueue.setAttribute("aria-expanded", "false");
-    }
-    if (!els.trackCtxMenu.hidden && !els.trackCtxMenu.contains(e.target)) {
-      closeTrackContextMenu();
     }
   });
 
@@ -3424,15 +3489,6 @@
     sendIpc({ cmd: "logout" });
   });
 
-  els.btnWaveTune.addEventListener("click", (e) => {
-    e.stopPropagation();
-    const nextHidden = !els.moodCapsule.hidden;
-    if (!nextHidden) closeWavePopovers("tune");
-    els.moodCapsule.hidden = nextHidden;
-    els.btnWaveTune.classList.toggle("is-active", !nextHidden);
-    els.btnWaveTune.setAttribute("aria-expanded", nextHidden ? "false" : "true");
-  });
-
   function syncWaveChipStates() {
     els.waveSettingChips.forEach((c) => {
       const axis = c.dataset.waveAxis;
@@ -3450,12 +3506,6 @@
       state.activeWaveLanguage === "any";
     els.btnResetWaveTune.hidden = isDefault;
   }
-
-  els.btnCloseTune.addEventListener("click", () => {
-    els.moodCapsule.hidden = true;
-    els.btnWaveTune.classList.remove("is-active");
-    els.btnWaveTune.setAttribute("aria-expanded", "false");
-  });
 
   els.btnResetWaveTune.addEventListener("click", () => {
     state.activeMood = "all";
@@ -3772,7 +3822,8 @@
   function updateFocusSource() {
     const radio = isRadio();
     els.btnFocusTabQueue.textContent = radio ? "Моя волна" : "Очередь";
-    document.getElementById("focus-scope").hidden = !radio;
+    els.focusOverlay.classList.toggle("no-visual", radio && scopeMode === "off" && state.focusTab === "queue");
+    document.getElementById("focus-scope").hidden = !radio || scopeMode === "off";
     document.getElementById("focus-track-list").hidden = radio;
     syncScope();
   }
@@ -3782,26 +3833,44 @@
   let scopeFrame = 0;
   const scopeKey = "yamrust.scopeMode";
   const scopes = document.querySelectorAll("#wave-scope, #focus-scope");
-  let spectrum = true;
-  try { spectrum = localStorage.getItem(scopeKey) !== "waveform"; } catch {}
+  const scopeButtons = [...document.querySelectorAll("[data-scope]")];
+  const scopeNames = Object.fromEntries(scopeButtons.map(btn => [btn.dataset.scope, btn.textContent.trim()]));
+  const nextScope = { fl: "spectrum", spectrum: "waveform", waveform: "fl" };
+  let scopeMode = "fl";
+  try {
+    const saved = localStorage.getItem(scopeKey);
+    if (scopeButtons.some(btn => btn.dataset.scope === saved)) scopeMode = saved;
+  } catch {}
 
-  function labelScopes() {
-    const label = spectrum
-      ? "Спектр частот · Нажмите для перехода к осциллограмме"
-      : "Осциллограмма · Нажмите для перехода к спектру частот";
+  function showScopeMode() {
+    const label = scopeMode === "off" ? "" :
+      scopeNames[scopeMode] + " · Нажмите, чтобы включить «" + scopeNames[nextScope[scopeMode]] + "»";
+    for (const btn of scopeButtons) {
+      const selected = btn.dataset.scope === scopeMode;
+      btn.classList.toggle("is-active", selected);
+      btn.setAttribute("aria-pressed", String(selected));
+    }
     for (const canvas of scopes) {
+      canvas.dataset.mode = scopeMode;
       canvas.title = label;
       canvas.setAttribute("aria-label", label);
     }
+    document.getElementById("wave-scope").hidden = scopeMode === "off";
   }
-  labelScopes();
+  function selectScope(mode) {
+    spectrumLevels = null;
+    scopeMode = mode;
+    try { localStorage.setItem(scopeKey, mode); } catch {}
+    showScopeMode();
+    updateFocusSource();
+  }
+  showScopeMode();
+  for (const btn of scopeButtons) {
+    btn.addEventListener("click", () => selectScope(btn.dataset.scope));
+  }
   for (const canvas of scopes) {
     canvas.addEventListener("click", () => {
-      spectrum = !spectrum;
-      try { localStorage.setItem(scopeKey, spectrum ? "spectrum" : "waveform"); } catch {}
-      labelScopes();
-      drawScope(canvas, null);
-      syncScope();
+      selectScope(nextScope[scopeMode]);
     });
     canvas.addEventListener("keydown", (e) => {
       if (e.key !== "Enter" && e.key !== " ") return;
@@ -3812,11 +3881,32 @@
   }
 
   function activeScope() {
-    if (document.hidden || els.appView.hidden) return null;
+    if (scopeMode === "off" || document.hidden || els.appView.hidden || !els.settingsModal.hidden) return null;
     if (state.focusOpen) {
       return state.focusTab === "queue" && isRadio() ? document.getElementById("focus-scope") : null;
     }
     return els.tabWave.hidden ? null : document.getElementById("wave-scope");
+  }
+
+  // Time constants in ms keep the envelope independent of the display refresh rate.
+  let spectrumLevels = null;
+  let spectrumTime = 0;
+  function followSpectrum(samples) {
+    const now = performance.now();
+    const dt = now - spectrumTime;
+    spectrumTime = now;
+    if (!spectrumLevels || spectrumLevels.length !== samples.length || dt > 160) {
+      spectrumLevels = Float32Array.from(samples);
+    } else {
+      const fl = scopeMode === "fl";
+      const attack = fl ? Math.exp(-dt / 16) : 0;
+      const release = Math.exp(-dt / (fl ? 44 : 58));
+      for (let i = 0; i < samples.length; i++) {
+        const delta = spectrumLevels[i] - samples[i];
+        spectrumLevels[i] = samples[i] + delta * (delta > 0 ? release : attack);
+      }
+    }
+    return spectrumLevels;
   }
 
   function drawScope(canvas, samples) {
@@ -3832,22 +3922,21 @@
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, width, height);
     ctx.strokeStyle = "#fff";
-    ctx.lineWidth = 1.15;
+    ctx.lineWidth = 1;
+    ctx.lineCap = "round";
     ctx.lineJoin = "round";
     ctx.beginPath();
-    const baseline = height * (spectrum ? 0.94 : 0.5);
+    const spectrum = scopeMode !== "waveform";
+    const baseline = spectrum ? height - 2 : height / 2;
+    if (!spectrum || !samples?.some(v => v > 0)) spectrumLevels = null;
     if (spectrum && samples?.length > 1) {
-      // Smooth between neighbouring frequencies only, never delay the next beat.
-      const step = width / (samples.length - 1);
-      const y = value => baseline - height * 0.88 * value / 32767;
-      let prev = y(samples[0]);
-      ctx.moveTo(0, prev);
-      for (let i = 1; i < samples.length; i++) {
-        const next = y(samples[i]);
-        ctx.quadraticCurveTo((i - 1) * step, prev, (i - 0.5) * step, (prev + next) / 2);
-        prev = next;
+      const levels = followSpectrum(samples);
+      const step = width / (levels.length - 1);
+      const gain = (height - 4) / 32767;
+      ctx.moveTo(0, baseline - levels[0] * gain);
+      for (let i = 1; i < levels.length; i++) {
+        ctx.lineTo(i * step, baseline - levels[i] * gain);
       }
-      ctx.lineTo(width, prev);
     } else if (samples?.length > 1) {
       samples.forEach((value, i) => {
         const x = width * i / (samples.length - 1);
@@ -3873,7 +3962,7 @@
       scopeFrame = 0;
       if (!activeScope() || !state.isLoaded || state.isPaused || !state.volume) return;
       scopeRequest = performance.now();
-      sendIpc({ cmd: "scope", spectrum });
+      sendIpc({ cmd: "scope", mode: scopeMode });
     });
   }
   window.addEventListener("resize", syncScope);
@@ -4322,6 +4411,7 @@
     els.crossfadeBtns.forEach((btn) => {
       const val = Number(btn.dataset.crossfade || 0);
       btn.classList.toggle("is-active", val === cfRounded);
+      btn.setAttribute("aria-pressed", String(val === cfRounded));
     });
     els.speedBtns.forEach((btn) => {
       const val = Number(btn.dataset.speed || 1);
@@ -4432,6 +4522,7 @@
   function closeSettingsModal() {
     if (els.settingsModal) els.settingsModal.hidden = true;
     els.appView.classList.remove("is-settings-open");
+    syncScope();
   }
 
   if (els.btnOpenSettings) {
@@ -4705,12 +4796,6 @@
         els.btnUserMenu.setAttribute("aria-expanded", "false");
         return;
       }
-      if (!els.moodCapsule.hidden) {
-        els.moodCapsule.hidden = true;
-        els.btnWaveTune.classList.remove("is-active");
-        els.btnWaveTune.setAttribute("aria-expanded", "false");
-        return;
-      }
       if (!els.waveQueueDrawer.hidden) {
         els.waveQueueDrawer.hidden = true;
         els.btnWaveQueue.classList.remove("is-active");
@@ -4774,13 +4859,14 @@
       case "scope": {
         scopeRequest = 0;
         const canvas = activeScope();
-        if (canvas && ev.spectrum === spectrum && state.isLoaded && !state.isPaused && state.volume) {
+        if (canvas && ev.mode === scopeMode && state.isLoaded && !state.isPaused && state.volume) {
           drawScope(canvas, ev.samples);
         }
         syncScope();
         break;
       }
       case "ready":
+        els.authView.classList.toggle("is-starting", !!ev.has_token);
         if (ev.version) {
           state.appVersion = ev.version;
           if (els.appVersionLabel) els.appVersionLabel.textContent = "v" + ev.version;
@@ -4861,6 +4947,7 @@
         break;
 
       case "auth_required":
+        els.authView.classList.remove("is-starting");
         state.account = null;
         state.currentTrack = null;
         state.queue = [];
@@ -4909,6 +4996,7 @@
       }
 
       case "login_error":
+        els.authView.classList.remove("is-starting");
         els.btnTokenSubmit.disabled = false;
         setAuthStatus(ev.message || "", Boolean(ev.message));
         setBrowserPending(false);
